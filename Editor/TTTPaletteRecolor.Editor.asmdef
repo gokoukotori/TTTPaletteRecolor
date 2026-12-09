@@ -1,0 +1,11 @@
+{
+    "name": "TTTPaletteRecolor.Editor",
+    "rootNamespace": "TTTPaletteRecolor.Editor",
+    "references": [
+        "TTTPaletteRecolor",
+        "nadena.dev.ndmf",
+        "net.rs64.tex-trans-tool.runtime",
+        "net.rs64.tex-trans-core"
+    ],
+    "includePlatforms": ["Editor"]
+}

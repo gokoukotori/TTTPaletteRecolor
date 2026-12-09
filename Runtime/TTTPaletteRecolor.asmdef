@@ -1,0 +1,9 @@
+{
+    "name": "TTTPaletteRecolor",
+    "rootNamespace": "TTTPaletteRecolor",
+    "references": [
+        "net.rs64.tex-trans-core",
+        "net.rs64.tex-trans-tool.runtime",
+        "nadena.dev.ndmf.runtime"
+    ]
+}

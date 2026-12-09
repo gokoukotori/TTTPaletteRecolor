@@ -1,0 +1,13 @@
+{
+  "name": "com.gokoukotori.ttt-palette-recolor",
+  "displayName": "TTT Palette Recolor",
+  "version": "0.1.0",
+  "unity": "2022.3",
+  "description": "Palette suggestions and non-destructive multi-color adjustment for TexTransTool's MultiLayerImageCanvas.",
+  "author": { "name": "GokouKotori" },
+  "vpmDependencies": {
+    "net.rs64.tex-trans-tool": ">=1.1.0-beta.9",
+    "net.rs64.tex-trans-core": ">=0.3.0-beta.2",
+    "nadena.dev.ndmf": ">=1.15.1"
+  }
+}
