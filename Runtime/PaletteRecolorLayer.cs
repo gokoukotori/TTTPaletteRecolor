@@ -39,7 +39,7 @@ namespace TTTPaletteRecolor
     [AddComponentMenu(PaletteRecolorLayer.MenuPath)]
     public sealed class PaletteRecolorLayer : MonoBehaviour, IExternalToolCanBehaveAsGrabLayerV1, INDMFEditorOnly
     {
-        internal const string MenuPath = "GokouKotori/TTT Palette Recolor/配色補正レイヤー";
+        internal const string MenuPath = "Gokoukotori/TTT Palette Recolor/配色補正レイヤー";
 
         [SerializeField] private PaletteMapping[] mappings = Array.Empty<PaletteMapping>();
         [SerializeField, Range(0f, 1f)] private float lightness = 1f;
