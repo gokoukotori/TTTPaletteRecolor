@@ -185,39 +185,8 @@ namespace TTTPaletteRecolor.Editor
             }
         }
 
-        private static Texture2D ReadPixels(RenderTexture source)
-        {
-            var previousActive = RenderTexture.active;
-            var previousSrgbWrite = GL.sRGBWrite;
-            var rgba8 = RenderTexture.GetTemporary(source.width, source.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
-            Texture2D texture = null;
-            try
-            {
-                // TTT stores gamma-encoded channel values in a linear-format RenderTexture.
-                GL.sRGBWrite = false;
-                Graphics.Blit(source, rgba8);
-                RenderTexture.active = rgba8;
-                texture = new Texture2D(source.width, source.height, TextureFormat.RGBA32, false, true)
-                {
-                    hideFlags = HideFlags.HideAndDontSave
-                };
-                texture.ReadPixels(new Rect(0, 0, source.width, source.height), 0, 0, false);
-                texture.Apply(false);
-                return texture;
-            }
-            catch
-            {
-                if (texture)
-                    Object.DestroyImmediate(texture);
-                throw;
-            }
-            finally
-            {
-                RenderTexture.active = previousActive;
-                GL.sRGBWrite = previousSrgbWrite;
-                RenderTexture.ReleaseTemporary(rgba8);
-            }
-        }
+        private static Texture2D ReadPixels(RenderTexture source) =>
+            PaletteRecolorRenderer.ReadInput(source, source.width, source.height);
 
         private sealed class SnapshotLayer : GrabLayer<ITexTransToolForUnity>
         {

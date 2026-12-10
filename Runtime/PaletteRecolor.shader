@@ -4,6 +4,8 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
     {
         _MainTex ("Source", 2D) = "white" {}
         _UvCoverage ("UV Coverage", 2D) = "black" {}
+        _UvOccupancy ("All Used UVs", 2D) = "black" {}
+        _Regions ("Color Regions", 2D) = "black" {}
     }
 
     SubShader
@@ -21,12 +23,16 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
             #define MAX_COLORS 8
             sampler2D _MainTex;
             sampler2D _UvCoverage;
-            float4 _SourceColors[MAX_COLORS];
-            float4 _TargetColors[MAX_COLORS];
+            sampler2D _UvOccupancy;
+            sampler2D _Regions;
+            float4 _UvCoverage_TexelSize;
+            float4 _Regions_TexelSize;
             float4 _SourceLabs[MAX_COLORS];
             float4 _TargetLabs[MAX_COLORS];
             int _ColorCount;
             float _Lightness;
+            float _PadUvEdges;
+            float2 _RepeatAxes;
 
             float3 ToLinear(float3 c)
             {
@@ -97,12 +103,6 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 return sqrt(lightness * lightness + 0.04);
             }
 
-            // Keep this metric in sync with PaletteColors.ShadeKey.
-            float3 ShadeKey(float3 lab)
-            {
-                return float3(lab.x * 0.4, lab.yz * (0.55 / ChromaScale(lab.x)));
-            }
-
             float3 Transfer(float3 lab, float3 source, float3 target)
             {
                 float targetLightness = lerp(source.x, target.x, _Lightness);
@@ -131,63 +131,127 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 return float3(lightness, (targetTone + residual) * ChromaScale(lightness));
             }
 
-            float4 Recolor(v2f_img input) : SV_Target
+            struct RegionBlend
             {
-                float4 original = tex2D(_MainTex, input.uv);
-                if (_ColorCount == 0 || original.a == 0 || tex2D(_UvCoverage, input.uv).r < 0.5)
-                    return original;
+                uint labels;
+                float coverage;
+                float support;
+                float shadeSupport;
+                float3 delta;
+                float3 shadeDelta;
+            };
 
-                // No automatic sRGB conversion takes place on the MLIC render texture.
-                float3 lab = ToLab(original.rgb);
-                float3 key = ShadeKey(lab);
-                float3 delta = 0;
-                float weightSum = 0;
-                float closestProtectedWeight = 0;
-                float closestEditableWeight = 0;
-                bool changesNeutral = false;
-                [loop]
-                for (int i = 0; i < min(_ColorCount, MAX_COLORS); i++)
+            float ChannelRange(float3 rgb)
+            {
+                return max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
+            }
+
+            void AccumulateRegion(float2 uv, float weight, float3 original, float3 lab, inout RegionBlend blend)
+            {
+                if (weight == 0) return;
+                float2 halfTexel = _Regions_TexelSize.xy * 0.5;
+                uv = clamp(uv, halfTexel, 1 - halfTexel);
+                float3 region = tex2Dlod(_Regions, float4(uv, 0, 0)).rgb;
+                // A tap outside the UV footprint has no color assignment to blend.
+                if (region.b < 0.5) return;
+                blend.coverage += weight;
+                float3 sampleColor = tex2Dlod(_MainTex, float4(uv, 0, 0)).rgb;
+                float3 difference = original - sampleColor;
+                // High-resolution edges restrict interpolation of the coarser region mask.
+                float similarity = exp2(-160.0 * dot(difference, difference));
+                float colorWeight = weight * similarity;
+                blend.support += colorWeight;
+
+                // Recover stronger shading of the same color without pulling in gray or white trim.
+                float colorRange = min(ChannelRange(original), ChannelRange(sampleColor));
+                float shadeWeight = colorWeight;
+                if (colorRange > 0.025 && similarity < 1)
                 {
-                    float3 source = _SourceLabs[i].xyz;
-                    float3 target = _TargetLabs[i].xyz;
-                    float3 rgbDelta = _TargetColors[i].rgb - _SourceColors[i].rgb;
-                    bool changed = dot(rgbDelta, rgbDelta) > 0.000000001;
-                    float3 keyDelta = key - ShadeKey(source);
-                    float distance2 = dot(keyDelta, keyDelta);
-                    float3 pixelDelta = original.rgb - _SourceColors[i].rgb;
-                    if (dot(pixelDelta, pixelDelta) < 0.000000001)
-                    {
-                        if (!changed)
-                            return original;
-                        return float4(_Lightness >= 0.99999 ? _TargetColors[i].rgb : ToSrgb(Transfer(source, source, target)), original.a);
-                    }
-
-                    // Inverse squared distance gives smooth boundaries and exact representative anchors.
-                    float divisor = distance2 + 0.000001;
-                    float weight = 1.0 / (divisor * divisor);
-                    weightSum += weight;
-                    if (_SourceColors[i].w > 0.5)
-                        closestProtectedWeight = max(weight, closestProtectedWeight);
-                    else
-                        closestEditableWeight = max(weight, closestEditableWeight);
-                    if (changed)
-                    {
-                        delta += (Transfer(lab, source, target) - lab) * weight;
-                        changesNeutral = changesNeutral || length(source.yz) < 0.024;
-                    }
+                    float scale = dot(difference, sampleColor) / max(dot(sampleColor, sampleColor), 0.0001);
+                    float3 shadeDifference = difference - scale * sampleColor;
+                    float shadeSimilarity = exp2(-160.0 * dot(shadeDifference, shadeDifference));
+                    shadeWeight = weight * max(similarity, shadeSimilarity * smoothstep(0.025, 0.075, colorRange));
                 }
+                blend.shadeSupport += shadeWeight;
 
+                int index = (int)round(region.x * 255.0);
+                if (index >= _ColorCount || region.y == 0)
+                    return;
+                blend.labels |= 1u << index;
+                if (_SourceLabs[index].w == 0)
+                    return;
+
+                float3 corrected = Transfer(lab, _SourceLabs[index].xyz, _TargetLabs[index].xyz);
+                float3 correction = (corrected - lab) * region.y;
+                blend.delta += correction * colorWeight;
+                blend.shadeDelta += correction * shadeWeight;
+            }
+
+            float4 RecolorTexel(float2 uv, float4 original)
+            {
+                float3 lab = ToLab(original.rgb);
+                float2 grid = uv * _Regions_TexelSize.zw - 0.5;
+                float2 fraction = frac(grid);
+                float2 stepUv = _Regions_TexelSize.xy;
+                float2 center = (floor(grid) + 0.5) * stepUv;
+                RegionBlend blend = (RegionBlend)0;
+                AccumulateRegion(center, (1 - fraction.x) * (1 - fraction.y), original.rgb, lab, blend);
+                AccumulateRegion(center + float2(stepUv.x, 0), fraction.x * (1 - fraction.y), original.rgb, lab, blend);
+                AccumulateRegion(center + float2(0, stepUv.y), (1 - fraction.x) * fraction.y, original.rgb, lab, blend);
+                AccumulateRegion(center + stepUv, fraction.x * fraction.y, original.rgb, lab, blend);
+                // Retain color-guided boundaries between distinct labels, including locked trim.
+                bool singleLabel = (blend.labels & (blend.labels - 1u)) == 0;
+                float3 delta = singleLabel ? blend.shadeDelta : blend.delta;
                 if (dot(delta, delta) == 0)
                     return original;
 
-                float strength = changesNeutral ? 1 : smoothstep(0.008, 0.024, length(lab.yz));
-                if (closestProtectedWeight > 0)
-                    strength *= smoothstep(1.0, 2.0, closestEditableWeight / closestProtectedWeight);
-                if (strength == 0)
+                // Leave color closer to the source when no nearby mask sample is a strong match.
+                float support = singleLabel ? blend.shadeSupport : blend.support;
+                return float4(ToSrgb(lab + delta / max(support, 0.3 * blend.coverage)), original.a);
+            }
+
+            float4 Recolor(v2f_img input) : SV_Target
+            {
+                float2 uv = input.uv;
+                float4 original = tex2D(_MainTex, uv);
+                if (_ColorCount == 0) return original;
+                if (tex2D(_UvCoverage, uv).r >= 0.5)
+                    return original.a > 0 ? RecolorTexel(uv, original) : original;
+                if (_PadUvEdges == 0 || tex2D(_UvOccupancy, uv).r >= 0.5)
                     return original;
 
-                float3 result = lab + delta * (strength / weightSum);
-                return float4(ToSrgb(result), original.a);
+                // Bilinear filtering reads one texel beyond a UV edge. Fill this padding from a
+                // nearby corrected texel, unless an unselected island can also sample the padding.
+                float bestScore = 4;
+                float2 bestUv = uv;
+                float4 bestColor = original;
+                float2 halfTexel = _UvCoverage_TexelSize.xy * 0.5;
+                [loop]
+                for (int y = -1; y <= 1; y++)
+                [loop]
+                for (int x = -1; x <= 1; x++)
+                {
+                    if (x == 0 && y == 0) continue;
+                    float2 offset = float2(x, y);
+                    float2 tap = uv + offset * _UvCoverage_TexelSize.xy;
+                    tap = lerp(clamp(tap, halfTexel, 1 - halfTexel), frac(tap), _RepeatAxes);
+                    if (tex2Dlod(_UvCoverage, float4(tap, 0, 0)).r < 0.5)
+                    {
+                        if (tex2Dlod(_UvOccupancy, float4(tap, 0, 0)).r >= 0.5) return original;
+                        continue;
+                    }
+                    float4 sampleColor = tex2Dlod(_MainTex, float4(tap, 0, 0));
+                    if (sampleColor.a == 0) continue;
+                    float3 difference = original.rgb - sampleColor.rgb;
+                    float score = dot(difference, difference) + 0.02 * dot(offset, offset);
+                    if (score >= bestScore) continue;
+                    bestScore = score;
+                    bestUv = tap;
+                    bestColor = sampleColor;
+                }
+                if (bestScore == 4) return original;
+                float3 padded = RecolorTexel(bestUv, bestColor).rgb;
+                return any(padded != bestColor.rgb) ? float4(padded, original.a) : original;
             }
             ENDCG
         }

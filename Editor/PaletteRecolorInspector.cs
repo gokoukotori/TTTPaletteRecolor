@@ -18,14 +18,13 @@ namespace TTTPaletteRecolor.Editor
         private const string CanvasMenu = "CONTEXT/MultiLayerImageCanvas/" + AddLayerCommand;
         private const string FolderMenu = "CONTEXT/LayerFolder/" + AddLayerCommand;
         private const string LayerName = "配色補正";
-        private const int PreviewSize = 384;
         private const float MaximumMatchingDistance = .045f;
         private const double AnalysisDelay = .15;
         private const string CustomPaletteId = "custom";
         internal const string GeneratedPaletteId = "generated";
         private const string GeneratedPaletteName = "ベース色から生成";
-        private const int ManualRole = 5;
-        private const int DetailRole = 6;
+        private const int ManualRole = PaletteMapping.ManualRole;
+        private const int DetailRole = PaletteMapping.DetailRole;
         private const int LibraryTab = 0;
         private const int HarmonyTab = 1;
         private static readonly string[] RoleLabels = { "自動", "ベース", "ペア", "アクセント", "元色を維持", "任意色", "ディテール" };
@@ -64,6 +63,9 @@ namespace TTTPaletteRecolor.Editor
         private Color32[] inputPixels;
         private Texture2D inputMask;
         private byte[] inputCoverage;
+        private int[] inputIslands;
+        private PaletteRegions.Analysis inputAnalysis;
+        private Texture2D inputRegions;
         private Texture2D before;
         private Texture2D after;
         private string message;
@@ -331,6 +333,7 @@ namespace TTTPaletteRecolor.Editor
             LoadHarmonySettings();
             ReadPaletteSettings(saved);
             RestoreTargets(saved);
+            RebuildFixedPalette();
             message = null;
         }
 
@@ -349,7 +352,6 @@ namespace TTTPaletteRecolor.Editor
             if (IsGeneratedPalette && harmonyColors.Length > 0)
                 (baseColor, secondaryColor, accentColor, detailColor) =
                     (harmonyColors[0], harmonyColors[1], harmonyColors[2], harmonyColors[3]);
-            RebuildFixedPalette();
         }
 
         // A transparent serialized color represents a field that has never been set.
@@ -382,7 +384,7 @@ namespace TTTPaletteRecolor.Editor
             Texture2D display = null;
             try
             {
-                snapshot = CanvasSnapshot.Capture(canvas, Layer.transform, PreviewSize);
+                snapshot = CanvasSnapshot.Capture(canvas, Layer.transform, PaletteRecolorRenderer.AnalysisSize);
                 var pixels = snapshot.GetPixels32();
                 display = MakeDisplayTexture(snapshot.width, snapshot.height);
                 display.SetPixels32(pixels);
@@ -414,9 +416,15 @@ namespace TTTPaletteRecolor.Editor
             inputCoverage = coverage;
             analyzedUvSelection = (UvIslandId[])selection.Clone();
 
-            sources = mask
-                ? PaletteColors.Extract(inputPixels, input.width, input.height, coverage)
-                : Array.Empty<PaletteColors.SourceColor>();
+            if (inputRegions) DestroyImmediate(inputRegions);
+            inputRegions = null;
+            inputIslands = mask ? UvCoverageMask.CreateIslandMap(canvas, input.width, input.height, selection) : null;
+            inputAnalysis = mask
+                ? PaletteRegions.Analyze(inputPixels, input.width, input.height, coverage, islandMap: inputIslands)
+                : null;
+            sources = inputAnalysis?.Sources ?? Array.Empty<PaletteColors.SourceColor>();
+            if (sources.Length > 0)
+                inputRegions = PaletteRecolorRenderer.CreateRegionMap(inputAnalysis, input.width, input.height, coverage);
             roles = new int[sources.Length];
             manualColors = new Color[sources.Length];
             ReadPaletteSettings(previousMappings);
@@ -438,15 +446,14 @@ namespace TTTPaletteRecolor.Editor
             }
 
             int unmatched = RestoreTargets(previousMappings);
+            RebuildFixedPalette();
             if (unmatched > 0 && updateMappings)
                 SetMessage($"再分析で対応する色が見つからず、{unmatched} 件の手動指定を外しました。", MessageType.Warning);
-            if (updateMappings && previousMappings.Length > 0 && !SourcesMatch(previousMappings))
+            if (updateMappings && previousMappings.Length > 0)
                 UpdateLayer(recordMappingUndo);
             else
-            {
                 RefreshAfter();
-                if (coverageChanged && previousMappings.Length > 0) RefreshScenePreview();
-            }
+            if (coverageChanged && previousMappings.Length > 0) RefreshScenePreview();
         }
 
         internal void ToggleUvIsland(UvIslandId island)
@@ -656,9 +663,12 @@ namespace TTTPaletteRecolor.Editor
 
         private void RebuildFixedPalette()
         {
-            fixedPalette = !string.IsNullOrEmpty(presetId) && sources.Length > 0
-                ? PaletteColors.AssignPalette(sources, new[] { baseColor, secondaryColor, accentColor, detailColor })
-                : null;
+            fixedPalette = null;
+            if (string.IsNullOrEmpty(presetId) || sources.Length == 0) return;
+
+            var palette = new[] { baseColor, secondaryColor, accentColor, detailColor };
+            // Score the requested palette itself so the brightness slider can leave the color assignment stable.
+            fixedPalette = PaletteColors.AssignPalette(sources, palette, inputAnalysis?.Boundaries, roles, manualColors, 1f);
         }
 
         private void DrawMappings()
@@ -681,7 +691,11 @@ namespace TTTPaletteRecolor.Editor
                         manualColors[i] = EditorGUILayout.ColorField(GUIContent.none, manualColors[i], true, false, false, GUILayout.Width(43f));
                 }
             }
-            if (EditorGUI.EndChangeCheck()) UpdateLayer();
+            if (EditorGUI.EndChangeCheck())
+            {
+                RebuildFixedPalette();
+                UpdateLayer();
+            }
         }
 
         private static void DrawSwatches(Rect rect, Color[] colors)
@@ -743,9 +757,18 @@ namespace TTTPaletteRecolor.Editor
             var active = RenderTexture.active;
             var result = RenderTexture.GetTemporary(input.width, input.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
             Texture2D display = null;
+            Texture2D savedRegionMap = null;
             try
             {
-                PaletteRecolorRenderer.Draw(input, result, inputMask, Layer.Mappings, Layer.Lightness);
+                var mappings = Layer.Mappings;
+                if (inputMask && PaletteRecolorRenderer.HasChanges(mappings) && !SourcesMatch(mappings))
+                {
+                    var analysis = PaletteRegions.Analyze(inputPixels, input.width, input.height, inputCoverage,
+                        PaletteRecolorRenderer.GetSources(mappings), inputIslands);
+                    savedRegionMap = PaletteRecolorRenderer.CreateRegionMap(analysis, input.width, input.height, inputCoverage);
+                }
+                PaletteRecolorRenderer.Draw(input, result, inputMask, savedRegionMap ? savedRegionMap : inputRegions,
+                    mappings, Layer.Lightness);
                 RenderTexture.active = result;
                 display = MakeDisplayTexture(input.width, input.height);
                 display.ReadPixels(new Rect(0, 0, input.width, input.height), 0, 0, false);
@@ -763,6 +786,7 @@ namespace TTTPaletteRecolor.Editor
                 RenderTexture.active = active;
                 RenderTexture.ReleaseTemporary(result);
                 if (display != null) DestroyImmediate(display);
+                if (savedRegionMap != null) DestroyImmediate(savedRegionMap);
             }
         }
 
@@ -780,20 +804,21 @@ namespace TTTPaletteRecolor.Editor
             {
                 if (recordUndo) Undo.SetCurrentGroupName("配色を変更");
                 serializedObject.Update();
-                serializedObject.FindProperty("baseColor").colorValue = baseColor;
-                serializedObject.FindProperty("lightness").floatValue = lightness;
-                serializedObject.FindProperty("presetId").stringValue = presetId;
-                serializedObject.FindProperty("secondaryColor").colorValue = secondaryColor;
-                serializedObject.FindProperty("accentColor").colorValue = accentColor;
-                serializedObject.FindProperty("detailColor").colorValue = detailColor;
+                var settings = serializedObject.FindProperty("regionPalette");
+                settings.FindPropertyRelative("baseColor").colorValue = baseColor;
+                settings.FindPropertyRelative("lightness").floatValue = lightness;
+                settings.FindPropertyRelative("presetId").stringValue = presetId;
+                settings.FindPropertyRelative("secondaryColor").colorValue = secondaryColor;
+                settings.FindPropertyRelative("accentColor").colorValue = accentColor;
+                settings.FindPropertyRelative("detailColor").colorValue = detailColor;
                 if (IsGeneratedPalette)
                 {
-                    serializedObject.FindProperty("harmonyRuleId").stringValue = PaletteHarmony.Rules[harmonyRuleIndex].Id;
-                    serializedObject.FindProperty("harmonyBaseColor").colorValue = harmonyBaseColor;
-                    serializedObject.FindProperty("keepHarmonyBase").boolValue = keepHarmonyBase;
+                    settings.FindPropertyRelative("harmonyRuleId").stringValue = PaletteHarmony.Rules[harmonyRuleIndex].Id;
+                    settings.FindPropertyRelative("harmonyBaseColor").colorValue = harmonyBaseColor;
+                    settings.FindPropertyRelative("keepHarmonyBase").boolValue = keepHarmonyBase;
                 }
 
-                var entries = serializedObject.FindProperty("mappings");
+                var entries = settings.FindPropertyRelative("mappings");
                 entries.arraySize = mappings.Length;
                 for (int i = 0; i < mappings.Length; i++)
                 {
@@ -850,11 +875,14 @@ namespace TTTPaletteRecolor.Editor
             uvSelection.Release();
             if (input != null) DestroyImmediate(input);
             if (inputMask != null) DestroyImmediate(inputMask);
+            if (inputRegions != null) DestroyImmediate(inputRegions);
             if (before != null) DestroyImmediate(before);
             if (after != null) DestroyImmediate(after);
-            input = inputMask = before = after = null;
+            input = inputMask = inputRegions = before = after = null;
             inputPixels = null;
             inputCoverage = null;
+            inputIslands = null;
+            inputAnalysis = null;
         }
     }
 }

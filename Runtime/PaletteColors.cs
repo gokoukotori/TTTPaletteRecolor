@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 
 namespace TTTPaletteRecolor
@@ -7,8 +6,9 @@ namespace TTTPaletteRecolor
     public static class PaletteColors
     {
         public const int MaxColors = 8;
-        private const int SampleLimit = 65536;
         private const float NeutralChroma = 0.024f;
+        private const float RelatedToneDistance = 0.03f;
+        private const float MinimumVisiblePaletteChange = 0.02f;
 
         public struct SourceColor
         {
@@ -16,180 +16,10 @@ namespace TTTPaletteRecolor
             public float Share;
         }
 
-        public sealed class Candidate
+        internal sealed class Candidate
         {
-            public string Name;
             public Color[] Colors;
             public Color[] Palette;
-        }
-
-        private struct Sample
-        {
-            public Vector3 Lab;
-            public Vector3 Key;
-            public float Weight;
-        }
-
-        public static SourceColor[] Extract(Color32[] srgbPixels, int width, int height) =>
-            Extract(srgbPixels, width, height, null);
-
-        internal static SourceColor[] Extract(Color32[] srgbPixels, int width, int height, byte[] coverage)
-        {
-            if (srgbPixels == null || width <= 0 || height <= 0 || (long)width * height != srgbPixels.Length ||
-                (coverage != null && coverage.Length != srgbPixels.Length))
-                return Array.Empty<SourceColor>();
-
-            var samples = GatherSamples(srgbPixels, width, height, coverage, out float totalWeight);
-            if (samples.Length == 0)
-                return Array.Empty<SourceColor>();
-
-            var centers = new Vector3[MaxColors];
-            var labs = new Vector3[MaxColors];
-            var weights = new float[MaxColors];
-            centers[0] = samples[0].Key;
-            for (int i = 1, best = 0; i < samples.Length; i++)
-            {
-                if (samples[i].Weight <= samples[best].Weight)
-                    continue;
-
-                best = i;
-                centers[0] = samples[i].Key;
-            }
-
-            int count = 1;
-            while (true)
-            {
-                FitCenters(samples, centers, count, labs, weights);
-                if (count == MaxColors)
-                    break;
-
-                int seed = -1;
-                float bestScore = 0f;
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    Sample sample = samples[i];
-                    ClosestCenter(sample.Key, centers, count, out float distanceSquared);
-                    if (distanceSquared < 0.0036f)
-                        continue;
-
-                    // Let small but coherent accents compete with the dominant areas.
-                    float score = distanceSquared * Mathf.Sqrt(sample.Weight);
-                    if (score <= bestScore)
-                        continue;
-
-                    seed = i;
-                    bestScore = score;
-                }
-
-                if (seed < 0)
-                    break;
-
-                centers[count++] = samples[seed].Key;
-            }
-
-            var result = new List<SourceColor>(count);
-            for (int i = 0; i < count; i++)
-            {
-                float share = weights[i] / totalWeight;
-                if (share < 0.003f)
-                    continue;
-
-                result.Add(new SourceColor { Color = ToSrgb(labs[i]), Share = share });
-            }
-
-            result.Sort((left, right) => right.Share.CompareTo(left.Share));
-            return result.ToArray();
-        }
-
-        private static Sample[] GatherSamples(Color32[] pixels, int width, int height, byte[] coverage, out float totalWeight)
-        {
-            // Accumulate in gamma-RGB bins, then convert the mean of each bin to OKLab.
-            var bins = new Dictionary<int, Vector4>();
-            // Masked snapshots are already small. Scan all covered texels so islands between sample points are included.
-            float downscale = Mathf.Min(1f, Mathf.Sqrt(SampleLimit / (float)pixels.Length));
-            int columns = coverage != null ? width : Mathf.Clamp(Mathf.RoundToInt(width * downscale), 1, Mathf.Min(width, SampleLimit));
-            int rows = coverage != null ? height : Mathf.Clamp(Mathf.RoundToInt(height * downscale), 1, Mathf.Min(height, SampleLimit / columns));
-            totalWeight = 0f;
-            for (int row = 0; row < rows; row++)
-            {
-                int y = (int)(((2L * row + 1) * height) / (2L * rows));
-                for (int column = 0; column < columns; column++)
-                {
-                    int x = (int)(((2L * column + 1) * width) / (2L * columns));
-                    int pixelIndex = y * width + x;
-                    if (coverage != null && coverage[pixelIndex] == 0)
-                        continue;
-                    Color32 pixel = pixels[pixelIndex];
-                    if (pixel.a < 13)
-                        continue;
-
-                    float weight = pixel.a / 255f;
-                    int index = ((pixel.r >> 3) << 10) | ((pixel.g >> 3) << 5) | (pixel.b >> 3);
-                    bins.TryGetValue(index, out Vector4 bin);
-                    bins[index] = bin + new Vector4(pixel.r, pixel.g, pixel.b, 1f) * weight;
-                    totalWeight += weight;
-                }
-            }
-
-            var samples = new Sample[bins.Count];
-            int position = 0;
-            foreach (Vector4 bin in bins.Values)
-            {
-                float scale = 1f / (255f * bin.w);
-                Vector3 lab = ToLab(new Color(bin.x * scale, bin.y * scale, bin.z * scale));
-                samples[position++] = new Sample { Lab = lab, Key = ShadeKey(lab), Weight = bin.w };
-            }
-            return samples;
-        }
-
-        private static void FitCenters(Sample[] samples, Vector3[] centers, int count, Vector3[] labs, float[] weights)
-        {
-            var keys = new Vector3[count];
-            for (int iteration = 0; iteration < 8; iteration++)
-            {
-                Array.Clear(labs, 0, count);
-                Array.Clear(weights, 0, count);
-                Array.Clear(keys, 0, count);
-                foreach (Sample sample in samples)
-                {
-                    int nearest = ClosestCenter(sample.Key, centers, count, out _);
-                    labs[nearest] += sample.Lab * sample.Weight;
-                    keys[nearest] += sample.Key * sample.Weight;
-                    weights[nearest] += sample.Weight;
-                }
-
-                for (int i = 0; i < count; i++)
-                {
-                    if (weights[i] == 0f)
-                        continue;
-
-                    centers[i] = keys[i] / weights[i];
-                    labs[i] /= weights[i];
-                }
-            }
-        }
-
-        private static int ClosestCenter(Vector3 key, Vector3[] centers, int count, out float distanceSquared)
-        {
-            int nearest = 0;
-            distanceSquared = (key - centers[0]).sqrMagnitude;
-            for (int i = 1; i < count; i++)
-            {
-                float distance = (key - centers[i]).sqrMagnitude;
-                if (distance >= distanceSquared)
-                    continue;
-
-                distanceSquared = distance;
-                nearest = i;
-            }
-            return nearest;
-        }
-
-        // The shader uses the same coordinates to avoid treating a fabric's shadows as unrelated colors.
-        private static Vector3 ShadeKey(Vector3 lab)
-        {
-            float scale = 0.55f / ChromaScale(lab.x);
-            return new Vector3(lab.x * 0.4f, lab.y * scale, lab.z * scale);
         }
 
         private static float ChromaScale(float lightness)
@@ -197,124 +27,229 @@ namespace TTTPaletteRecolor
             return Mathf.Sqrt(lightness * lightness + 0.04f);
         }
 
-        public static Candidate[] Suggest(Color baseColor, SourceColor[] sources)
+        internal static Candidate AssignPalette(
+            SourceColor[] sources, Color[] palette, float[,] boundaries, int[] roles, Color[] manualColors, float lightness)
         {
-            if (sources == null || sources.Length == 0)
-                return Array.Empty<Candidate>();
+            int count = sources.Length;
+            var sourceLabs = Array.ConvertAll(sources, source => ToLab(source.Color));
+            var paletteLabs = Array.ConvertAll(palette, ToLab);
+            var assignedLabs = new Vector3[count, palette.Length];
+            var assignmentScores = new float[count, palette.Length];
+            var fixedColors = Array.ConvertAll(sources, source => source.Color);
+            var fixedLabs = (Vector3[])sourceLabs.Clone();
+            var fixedChoices = new bool[count];
+            int reservedColors = 0;
+            float totalBoundary = 0f;
+            float largestEditableShare = 0f;
+            lightness = Mathf.Clamp01(lightness);
 
-            var tones = new Vector3[sources.Length];
-            int dominant = 0;
-            int chromatic = -1;
-            for (int i = 0; i < sources.Length; i++)
-            {
-                tones[i] = ToLch(ToLab(sources[i].Color));
-                if (sources[i].Share > sources[dominant].Share)
-                    dominant = i;
-                if (!IsNeutral(tones[i]) && (chromatic < 0 || sources[i].Share > sources[chromatic].Share))
-                    chromatic = i;
-            }
+            for (int i = 0; i < count; i++)
+                if ((roles?[i] ?? 0) == 0)
+                    largestEditableShare = Mathf.Max(largestEditableShare, Mathf.Clamp01(sources[i].Share));
 
-            int primary = chromatic >= 0 ? chromatic : dominant;
-            int secondary = FindAccent(sources, tones, primary, -1, false);
-            int detail = -1;
-            if (secondary >= 0)
-                detail = FindAccent(sources, tones, primary, secondary, false);
-            else
+            for (int i = 0; i < count; i++)
             {
-                // A white or gray trim can carry an accent when the colored areas form a single hue family.
-                secondary = FindAccent(sources, tones, primary, -1, true);
-                if (secondary >= 0 && chromatic < 0)
-                    detail = FindAccent(sources, tones, primary, secondary, true);
-            }
-
-            Vector3 basis = ToLch(ToLab(baseColor));
-            if (IsNeutral(basis))
-                basis.z = chromatic >= 0 ? tones[chromatic].z : 250f;
-
-            var result = new List<Candidate>();
-            var original = Array.ConvertAll(sources, source => source.Color);
-            var anchors = new[] { primary, secondary, detail };
-            AddHarmony("トライアド", 120f, -120f);
-            AddHarmony("類似色", 30f, -30f);
-            AddHarmony("補色", 180f, 180f);
-            AddHarmony("分裂補色", 150f, -150f);
-
-            float chroma = Mathf.Clamp(basis.y, 0.035f, 0.22f);
-            float monoLightness = basis.x > 0.69f ? basis.x - 0.20f : basis.x + 0.16f;
-            Add("単色階調", new[]
-            {
-                Tone(monoLightness, chroma * 0.72f, basis.z),
-                Tone(monoLightness + 0.15f, chroma * 0.55f, basis.z),
-                Tone(monoLightness - 0.18f, chroma * 0.85f, basis.z)
-            });
-            Add("パステル", new[]
-            {
-                Tone(0.85f, 0.065f, basis.z),
-                Tone(0.94f, 0.035f, basis.z + 18f),
-                Tone(0.77f, 0.09f, basis.z - 45f)
-            });
-            Add("暗色調", new[]
-            {
-                Tone(0.37f, chroma * 0.9f, basis.z),
-                Tone(0.53f, chroma * 0.65f, basis.z - 18f),
-                Tone(0.68f, chroma, basis.z + 160f)
-            });
-            Add("モノトーン＋差し色", new[]
-            {
-                Tone(0.48f, 0.006f, basis.z),
-                secondary >= 0 && detail < 0 ? baseColor : Tone(0.89f, 0.004f, basis.z),
-                baseColor
-            });
-            if (secondary < 0)
-                Add("指定色", new[] { baseColor, baseColor, baseColor });
-            return result.ToArray();
-
-            void AddHarmony(string name, float pairOffset, float detailOffset)
-            {
-                // Keep the relative direction of the hue contrasts where both source hues are defined.
-                if (secondary >= 0 && !IsNeutral(tones[secondary]))
+                int role = roles?[i] ?? 0;
+                int paletteIndex = role switch { 1 => 0, 2 => 1, 3 => 2, PaletteMapping.DetailRole => 3, _ => -1 };
+                if (paletteIndex >= 0 && paletteIndex < palette.Length)
                 {
-                    float shift = Mathf.DeltaAngle(tones[primary].z, tones[secondary].z);
-                    float direct = Mathf.Abs(Mathf.DeltaAngle(shift, pairOffset));
-                    float reversed = Mathf.Abs(Mathf.DeltaAngle(shift, detailOffset));
-                    if (detail >= 0 && !IsNeutral(tones[detail]))
+                    fixedColors[i] = palette[paletteIndex];
+                    reservedColors |= 1 << paletteIndex;
+                }
+                else if (role == PaletteMapping.ManualRole && manualColors != null)
+                {
+                    fixedColors[i] = manualColors[i];
+                }
+
+                float share = Mathf.Clamp01(sources[i].Share);
+                fixedChoices[i] = role != 0 || share == 0f;
+                if (fixedChoices[i])
+                {
+                    fixedLabs[i] = EffectiveLab(sourceLabs[i], ToLab(fixedColors[i]), lightness);
+                }
+                float areaWeight = Mathf.Sqrt(share);
+                float baseAreaGap = largestEditableShare > 0f ? 1f - share / largestEditableShare : 0f;
+
+                float boundaryLength = 0f;
+                float boundaryContrast = 0f;
+                for (int other = 0; other < count; other++)
+                {
+                    if (other == i) continue;
+                    float edge = boundaries?[Mathf.Min(i, other), Mathf.Max(i, other)] ?? 0f;
+                    if (other > i) totalBoundary += edge;
+                    boundaryLength += edge;
+                    boundaryContrast += edge * Vector3.Distance(sourceLabs[i], sourceLabs[other]);
+                }
+
+                float distinctiveness = boundaryLength > 0f
+                    ? Mathf.InverseLerp(0.025f, 0.16f, boundaryContrast / boundaryLength)
+                    : 0f;
+                for (int j = 0; j < palette.Length; j++)
+                {
+                    Vector3 target = EffectiveLab(sourceLabs[i], paletteLabs[j], lightness);
+                    assignedLabs[i, j] = target;
+                    float rolePreference = j switch
                     {
-                        shift = Mathf.DeltaAngle(tones[primary].z, tones[detail].z);
-                        direct += Mathf.Abs(Mathf.DeltaAngle(shift, detailOffset));
-                        reversed += Mathf.Abs(Mathf.DeltaAngle(shift, pairOffset));
-                    }
-                    if (reversed < direct)
-                        (pairOffset, detailOffset) = (detailOffset, pairOffset);
+                        0 => 0.08f + 0.25f * areaWeight - 0.19f * baseAreaGap * baseAreaGap,
+                        1 => 0.11f + 0.03f * distinctiveness,
+                        2 => 0.085f * distinctiveness * (1f - 0.65f * share),
+                        _ => 0.06f * distinctiveness * (1f - 0.65f * share)
+                    };
+                    Vector3 shift = target - sourceLabs[i];
+                    float shiftCost = 0.18f * Mathf.Abs(shift.x) + 0.06f * shift.magnitude;
+                    assignmentScores[i, j] = areaWeight * (rolePreference - shiftCost);
                 }
-
-                Color pair = HarmonyTone(basis, pairOffset, 0.11f, tones, primary, secondary);
-                Color accent = HarmonyTone(basis, detailOffset, -0.08f, tones, primary, detail);
-                if (secondary < 0)
-                    Add(name + "（単色）", new[] { pair, baseColor, accent });
-                else
-                    Add(name, new[] { baseColor, pair, accent });
             }
 
-            void Add(string name, Color[] palette)
+            var bestColors = new Color[count];
+            var colors = new Color[count];
+            var labs = new Vector3[count];
+            float bestScore = float.NegativeInfinity;
+            int bestUsedColors = 0;
+            Search(0, reservedColors, 0f);
+            RecolorRelatedTones(sources, sourceLabs, bestColors, fixedChoices);
+            if (palette.Length > 0 && (bestUsedColors & 1) == 0)
+                ApplyBaseWhenNearlyUnchanged(sources, sourceLabs, bestColors, fixedChoices, palette[0], paletteLabs[0]);
+            return new Candidate { Palette = palette, Colors = bestColors };
+
+            // Assign each swatch to at most one automatic color group. The keep-original
+            // choice lets any group remain unedited and any palette slot remain unused.
+            void Search(int index, int usedColors, float score)
             {
-                var colors = BuildMapping(original, tones, anchors, palette);
-                if (!MappingsDiffer(colors, original))
-                    return;
-                foreach (Candidate candidate in result)
+                if (index == count)
                 {
-                    if (!MappingsDiffer(colors, candidate.Colors))
-                        return;
+                    if (score <= bestScore) return;
+                    bestScore = score;
+                    bestUsedColors = usedColors;
+                    Array.Copy(colors, bestColors, count);
+                    return;
                 }
-                result.Add(new Candidate { Name = name, Colors = colors, Palette = palette });
+
+                Select(index, usedColors, score, fixedColors[index], fixedLabs[index]);
+                if (fixedChoices[index]) return;
+
+                for (int j = 0; j < palette.Length; j++)
+                {
+                    int bit = 1 << j;
+                    if ((usedColors & bit) != 0) continue;
+                    Select(index, usedColors | bit, score + assignmentScores[index, j], palette[j], assignedLabs[index, j]);
+                }
+            }
+
+            void Select(int index, int usedColors, float score, Color color, Vector3 target)
+            {
+                if (totalBoundary > 0f)
+                {
+                    for (int other = 0; other < index; other++)
+                    {
+                        float edge = boundaries[other, index];
+                        if (edge <= 0f) continue;
+
+                        Vector3 before = sourceLabs[index] - sourceLabs[other];
+                        Vector3 after = target - labs[other];
+                        float lightnessError = Mathf.Abs(after.x - before.x);
+                        float contrastError = Mathf.Abs(after.magnitude - before.magnitude);
+                        float orderError = Mathf.Abs(before.x) >= 0.025f && before.x * after.x < 0f
+                            ? Mathf.Abs(before.x)
+                            : 0f;
+                        score -= (0.65f * lightnessError + 0.25f * contrastError + 0.4f * orderError)
+                            * edge / totalBoundary;
+                    }
+                }
+
+                colors[index] = color;
+                labs[index] = target;
+                Search(index + 1, usedColors, score);
             }
         }
 
-        internal static Candidate AssignPalette(SourceColor[] sources, Color[] palette)
+        private static void ApplyBaseWhenNearlyUnchanged(SourceColor[] sources, Vector3[] sourceLabs, Color[] targets,
+            bool[] fixedChoices, Color baseColor, Vector3 baseLab)
         {
-            var original = Array.ConvertAll(sources, source => source.Color);
-            var tones = Array.ConvertAll(original, color => ToLch(ToLab(color)));
-            var anchors = FindPaletteAnchors(sources, tones);
-            return new Candidate { Palette = palette, Colors = BuildMapping(original, tones, anchors, palette) };
+            int primary = -1;
+            float editableShare = 0f;
+            float totalChange = 0f;
+            for (int i = 0; i < sources.Length; i++)
+            {
+                if (fixedChoices[i]) continue;
+                float share = Mathf.Clamp01(sources[i].Share);
+                editableShare += share;
+                // Assignment stays stable across the slider. Measure the hue/chroma change with
+                // source lightness preserved, so a darker swatch of the same hue does not hide a no-op.
+                if (targets[i] != sources[i].Color)
+                    totalChange += share * ChangeWithSourceLightness(sourceLabs[i], ToLab(targets[i]));
+                if (primary < 0 || sources[i].Share > sources[primary].Share)
+                    primary = i;
+            }
+
+            if (primary < 0 || totalChange >= editableShare * MinimumVisiblePaletteChange)
+                return;
+            if (ChangeWithSourceLightness(sourceLabs[primary], baseLab) < MinimumVisiblePaletteChange)
+                return;
+
+            targets[primary] = baseColor;
+            var primaryTone = ToLch(sourceLabs[primary]);
+            if (IsNeutral(primaryTone)) return;
+            var baseTone = ToLch(baseLab);
+            for (int i = 0; i < sources.Length; i++)
+            {
+                if (i == primary || fixedChoices[i]) continue;
+                var tone = ToLch(sourceLabs[i]);
+                if (!AreRelatedChromaticTones(tone, primaryTone) ||
+                    ChangeWithSourceLightness(sourceLabs[i], ToLab(targets[i])) >= MinimumVisiblePaletteChange)
+                    continue;
+                targets[i] = TransferRelatedTone(tone, primaryTone, baseTone);
+            }
+        }
+
+        private static float ChangeWithSourceLightness(Vector3 source, Vector3 target) =>
+            Vector3.Distance(source, EffectiveLab(source, target, 0f));
+
+        private static void RecolorRelatedTones(SourceColor[] sources, Vector3[] sourceLabs, Color[] targets, bool[] fixedChoices)
+        {
+            var tones = Array.ConvertAll(sourceLabs, ToLch);
+            var assigned = new bool[tones.Length];
+            for (int i = 0; i < tones.Length; i++)
+                assigned[i] = !fixedChoices[i] && !IsNeutral(tones[i]) && sources[i].Color != targets[i];
+
+            for (int i = 0; i < tones.Length; i++)
+            {
+                Vector3 tone = tones[i];
+                if (fixedChoices[i] || assigned[i] || IsNeutral(tone)) continue;
+
+                // A palette swatch can also tint nearby source shades. Only use the original
+                // assignments as references so the tint cannot spread through a chain of colors.
+                int nearest = -1;
+                float distance = RelatedToneDistance;
+                for (int j = 0; j < tones.Length; j++)
+                {
+                    if (!assigned[j]) continue;
+                    float candidateDistance = RoleDistance(tone, tones[j], false);
+                    if (candidateDistance >= distance) continue;
+                    nearest = j;
+                    distance = candidateDistance;
+                }
+                if (nearest < 0) continue;
+
+                targets[i] = TransferRelatedTone(tone, tones[nearest], ToLch(ToLab(targets[nearest])));
+            }
+        }
+
+        private static Color TransferRelatedTone(Vector3 tone, Vector3 reference, Vector3 target)
+        {
+            float lightness = Mathf.Clamp01(target.x + (tone.x - reference.x));
+            float chromaRatio = (tone.y / ChromaScale(tone.x)) / (reference.y / ChromaScale(reference.x));
+            float chroma = target.y / ChromaScale(target.x) * Mathf.Clamp(chromaRatio, 0.5f, 2f) * ChromaScale(lightness);
+            float hue = target.z + Mathf.DeltaAngle(reference.z, tone.z);
+            return Tone(lightness, chroma, hue);
+        }
+
+        private static Vector3 EffectiveLab(Vector3 source, Vector3 target, float lightness)
+        {
+            // Match the lightness and chroma scaling used at a representative source color in Transfer.
+            float resultLightness = Mathf.Lerp(source.x, target.x, lightness);
+            float chromaScale = ChromaScale(resultLightness) / ChromaScale(target.x);
+            return ToLab(ToSrgb(new Vector3(resultLightness, target.y * chromaScale, target.z * chromaScale)));
         }
 
         internal static Color[] OriginalPalette(SourceColor[] sources)
@@ -348,9 +283,6 @@ namespace TTTPaletteRecolor
             return anchors;
         }
 
-        private static int FindAccent(SourceColor[] sources, Vector3[] tones, int primary, int secondary, bool neutral) =>
-            FindAccent(sources, tones, new[] { primary, secondary }, neutral);
-
         private static int FindAccent(SourceColor[] sources, Vector3[] tones, int[] anchors, bool neutral)
         {
             int best = -1;
@@ -377,47 +309,6 @@ namespace TTTPaletteRecolor
             return best;
         }
 
-        private static Color[] BuildMapping(Color[] original, Vector3[] tones, int[] anchors, Color[] palette)
-        {
-            var colors = (Color[])original.Clone();
-            for (int i = 0; i < original.Length; i++)
-            {
-                int role = Array.IndexOf(anchors, i);
-                if (role >= 0)
-                {
-                    colors[i] = palette[role];
-                    continue;
-                }
-                if (IsNeutral(tones[i]))
-                    continue;
-
-                float bestDistance = float.PositiveInfinity;
-                for (int j = 0; j < anchors.Length; j++)
-                {
-                    int anchor = anchors[j];
-                    if (anchor < 0 || IsNeutral(tones[anchor]))
-                        continue;
-
-                    float distance = RoleDistance(tones[i], tones[anchor], false);
-                    if (distance >= bestDistance)
-                        continue;
-
-                    bestDistance = distance;
-                    role = j;
-                }
-
-                if (role < 0)
-                    continue;
-
-                Vector3 sourceTone = tones[anchors[role]];
-                Vector3 targetTone = ToLch(ToLab(palette[role]));
-                float lightness = targetTone.x + (tones[i].x - sourceTone.x) * 0.8f;
-                float chroma = targetTone.y * Mathf.Clamp(tones[i].y / sourceTone.y, 0.5f, 1.5f);
-                colors[i] = Tone(lightness, chroma, targetTone.z);
-            }
-            return colors;
-        }
-
         private static float RoleDistance(Vector3 a, Vector3 b, bool neutral)
         {
             if (neutral)
@@ -435,25 +326,6 @@ namespace TTTPaletteRecolor
             return Mathf.Sqrt(chromaDifference * chromaDifference + hueDifference * hueDifference);
         }
 
-        private static bool MappingsDiffer(Color[] first, Color[] second)
-        {
-            for (int i = 0; i < first.Length; i++)
-            {
-                if ((ToLab(first[i]) - ToLab(second[i])).sqrMagnitude > 0.0001f)
-                    return true;
-            }
-            return false;
-        }
-
-        private static Color HarmonyTone(Vector3 basis, float offset, float lightnessOffset, Vector3[] tones, int primary, int index)
-        {
-            float sourceLightness = index >= 0 ? (tones[index].x - tones[primary].x) * 0.45f : 0f;
-            float sourceChroma = index >= 0 ? tones[index].y : 0.10f;
-            float lightness = Mathf.Clamp(basis.x + lightnessOffset + sourceLightness, 0.22f, 0.90f);
-            float chroma = Mathf.Clamp((basis.y + sourceChroma) * 0.55f, 0.075f, 0.25f);
-            return Tone(lightness, chroma, basis.z + offset);
-        }
-
         internal static Color Tone(float lightness, float chroma, float hue)
         {
             float radians = hue * Mathf.Deg2Rad;
@@ -461,6 +333,9 @@ namespace TTTPaletteRecolor
         }
 
         internal static bool IsNeutral(Vector3 tone) => tone.y < NeutralChroma;
+        internal static bool IsNeutralLab(Vector3 lab) => lab.y * lab.y + lab.z * lab.z < NeutralChroma * NeutralChroma;
+        internal static bool AreRelatedChromaticTones(Vector3 left, Vector3 right) =>
+            !IsNeutral(left) && !IsNeutral(right) && RoleDistance(left, right, false) < RelatedToneDistance;
 
         // OKLab matrices from Björn Ottosson: https://bottosson.github.io/posts/oklab/
         public static Vector3 ToLab(Color srgb)

@@ -60,15 +60,8 @@ namespace TTTPaletteRecolor
         internal static Texture2D Create(MultiLayerImageCanvas canvas, int width, int height, out byte[] pixels,
             IReadOnlyCollection<UvIslandId> selection = null)
         {
-            pixels = null;
-            var target = canvas ? canvas.TargetTexture?.SelectTexture : null;
-            if (!target)
-                return null;
-
-            var rasterizer = new Rasterizer(width, height, target.wrapModeU, target.wrapModeV);
-            var selected = selection?.Count > 0 ? new HashSet<UvIslandId>(selection) : null;
-            VisitMeshes(canvas, target, rasterizer, selected, null);
-            if (!rasterizer.HasCoverage)
+            pixels = CreatePixels(canvas, width, height, selection);
+            if (pixels == null)
                 return null;
 
             var mask = new Texture2D(width, height, TextureFormat.R8, false, true)
@@ -80,9 +73,8 @@ namespace TTTPaletteRecolor
             };
             try
             {
-                mask.SetPixelData(rasterizer.Pixels, 0);
+                mask.SetPixelData(pixels, 0);
                 mask.Apply(false, true);
-                pixels = rasterizer.Pixels;
                 return mask;
             }
             catch
@@ -90,6 +82,31 @@ namespace TTTPaletteRecolor
                 Object.DestroyImmediate(mask);
                 throw;
             }
+        }
+
+        internal static byte[] CreatePixels(MultiLayerImageCanvas canvas, int width, int height,
+            IReadOnlyCollection<UvIslandId> selection)
+        {
+            var target = canvas ? canvas.TargetTexture?.SelectTexture : null;
+            if (!target)
+                return null;
+
+            var rasterizer = new Rasterizer(width, height, target.wrapModeU, target.wrapModeV);
+            var selected = selection?.Count > 0 ? new HashSet<UvIslandId>(selection) : null;
+            VisitMeshes(canvas, target, rasterizer, selected, null);
+            return rasterizer.HasCoverage ? rasterizer.Pixels : null;
+        }
+
+        internal static int[] CreateIslandMap(MultiLayerImageCanvas canvas, int width, int height,
+            IReadOnlyCollection<UvIslandId> selection)
+        {
+            var islands = FindIslands(canvas);
+            if (selection?.Count > 0)
+            {
+                var selected = new HashSet<UvIslandId>(selection);
+                islands.RemoveAll(island => !selected.Contains(island.Id));
+            }
+            return CreateIslandMap(islands, canvas.TargetTexture.SelectTexture, width, height);
         }
 
         internal static List<UvIsland> FindIslands(MultiLayerImageCanvas canvas)
