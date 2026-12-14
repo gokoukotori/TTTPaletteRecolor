@@ -109,7 +109,7 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 return sqrt(lightness * lightness + 0.04);
             }
 
-            float3 Transfer(float3 lab, float3 source, float3 target)
+            float3 Transfer(float3 lab, float3 source, float3 target, bool continuousShade = false)
             {
                 float targetLightness = lerp(source.x, target.x, _Lightness);
                 float shift = targetLightness - source.x;
@@ -121,7 +121,9 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 float lightness = saturate(lab.x + shift * saturate(headroom));
                 float2 sourceTone = source.yz / ChromaScale(source.x);
                 float2 targetTone = target.yz / ChromaScale(target.x);
-                float2 residual = lab.yz / ChromaScale(lab.x) - sourceTone;
+                float inputScale = ChromaScale(lab.x);
+                float outputScale = ChromaScale(lightness);
+                float2 residual = lab.yz / inputScale - sourceTone;
 
                 // Carry the original hue variation along with the representative color's rotation.
                 float sourceChroma2 = dot(sourceTone, sourceTone);
@@ -133,9 +135,19 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                     float sine = (sourceTone.x * targetTone.y - sourceTone.y * targetTone.x) / denom;
                     float2 rotated = float2(cosine * residual.x - sine * residual.y, sine * residual.x + cosine * residual.y);
                     float scale = clamp(sqrt(targetChroma2 / sourceChroma2), 0.35, 2.5);
+                    // A brighter, more saturated dye can amplify tiny block-compression
+                    // errors twice. Preserve small chroma differences at their input
+                    // magnitude while keeping the full rotation and the lightness detail.
+                    float gainLimit = inputScale / outputScale;
+                    // A fold loses chroma along the dye axis. Keep that loss
+                    // from increasing the gain on tiny compression differences.
+                    float2 variation = residual;
+                    if (continuousShade)
+                        variation += sourceTone * saturate(-dot(residual, sourceTone) / sourceChroma2);
+                    scale = lerp(min(scale, gainLimit), scale, smoothstep(0.012, 0.04, length(variation) * inputScale));
                     residual = lerp(residual, rotated * scale, smoothstep(0.015, 0.055, sqrt(sourceChroma2)));
                 }
-                return float3(lightness, (targetTone + residual) * ChromaScale(lightness));
+                return float3(lightness, (targetTone + residual) * outputScale);
             }
 
             struct RegionBlend
@@ -162,13 +174,39 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 // A tap outside the UV footprint has no color assignment to blend.
                 if (region.b < 0.5) return;
                 blend.coverage += weight;
+                int packedLabel = (int)round(region.x * 255.0);
+                int packedAnchor = (int)round(region.a * 255.0);
+                int index = packedLabel & 15;
+                int shade = packedAnchor & 143;
+                int anchor = (shade & 127) - 1;
+                int model = (packedLabel >> 4) | (packedAnchor & 112);
+                float strength = region.y;
+                // Only suppress uncertainty when every close candidate changes to the same color.
+                int weightOrAlternatives = (int)round(region.b * 255.0) & 127;
+                if (shade == 0 && weightOrAlternatives != 0 && index < _ColorCount)
+                {
+                    int sameTarget = (int)_TargetLabs[min(index, _ColorCount - 1)].w;
+                    if ((sameTarget & weightOrAlternatives) == weightOrAlternatives) strength = 1;
+                }
+                bool assigned = index < _ColorCount && strength > 0;
+                float mode = assigned ? _SourceLabs[min(index, _ColorCount - 1)].w : 0;
+                // A stitch can be narrower than a mask texel. Resolve the thread
+                // and cloth on the original image instead of matching a blurred tap.
+                bool stitch = model >= 120 && anchor >= 0 && anchor < _ColorCount &&
+                    (model & 7) < _ColorCount && mode >= 0 && mode <= 1;
+                if (stitch)
+                {
+                    index = model & 7;
+                    strength = 1;
+                    assigned = true;
+                    mode = _SourceLabs[index].w;
+                }
                 float3 sampleColor = tex2Dlod(_MainTex, float4(uv, 0, 0)).rgb;
                 float3 difference = original - sampleColor;
                 // High-resolution edges restrict interpolation of the coarser region mask.
-                float similarity = exp2(-160.0 * dot(difference, difference));
+                float similarity = stitch ? 1 : exp2(-160.0 * dot(difference, difference));
                 float colorWeight = weight * similarity;
                 blend.support += colorWeight;
-                int shade = (int)round(region.a * 255.0) & 143;
 
                 // Recover stronger shading of the same color without pulling in gray or white trim.
                 float colorRange = min(ChannelRange(original), ChannelRange(sampleColor));
@@ -191,23 +229,15 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 }
                 blend.shadeSupport += shadeWeight;
 
-                int index = (int)round(region.x * 255.0) & 15;
-                float strength = region.y;
-                // Only suppress uncertainty when every close candidate changes to the same color.
-                int weightOrAlternatives = (int)round(region.b * 255.0) & 127;
-                if (shade == 0 && weightOrAlternatives != 0 && index < _ColorCount)
-                {
-                    int sameTarget = (int)_TargetLabs[min(index, _ColorCount - 1)].w;
-                    if ((sameTarget & weightOrAlternatives) == weightOrAlternatives) strength = 1;
-                }
-                int anchor = (shade & 127) - 1;
-                bool assigned = index < _ColorCount && strength > 0;
-                float mode = assigned ? _SourceLabs[min(index, _ColorCount - 1)].w : 0;
                 if (shade == 128 && mode >= 0 && mode <= 1) return; // Neutral end piece.
                 float inherited = 0;
                 // A neutral seam can fill an untinted shadow even from an explicit base.
                 // Between two automatic tints, only matching fabric contributes a weight.
-                if (anchor >= 0 && anchor < _ColorCount && mode >= 0 && mode <= 1)
+                if (stitch)
+                {
+                    inherited = 1 - smoothstep(_SourceLabs[anchor].x, _SourceLabs[index].x, lab.x);
+                }
+                else if (anchor >= 0 && anchor < _ColorCount && mode >= 0 && mode <= 1)
                 {
                     float anchorMode = _SourceLabs[anchor].w;
                     bool sharedShade = (shade & 128) != 0;
@@ -232,7 +262,19 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 {
                     blend.labels |= 1u << anchor;
                     if (_SourceLabs[anchor].w > 0)
-                        correction += (Transfer(lab, _SourceLabs[anchor].xyz, _TargetLabs[anchor].xyz) - lab) * inherited;
+                    {
+                        bool gradient = (shade & 128) != 0 && weightOrAlternatives == 0;
+                        float3 delta = Transfer(lab, _SourceLabs[anchor].xyz, _TargetLabs[anchor].xyz, gradient) - lab;
+                        // Fade brightening on the original texel to avoid lifting
+                        // near-black folds. Transfer already scales darkening.
+                        if (gradient)
+                        {
+                            float end = clamp(_SourceLabs[anchor].x, 0.001, 0.25);
+                            float fade = smoothstep(0.2 * end, end, lab.x);
+                            delta *= float3(delta.x > 0 ? fade : 1, fade, fade);
+                        }
+                        correction += delta * inherited;
+                    }
                 }
                 blend.delta += correction * colorWeight;
                 blend.shadeDelta += correction * shadeWeight;
@@ -245,7 +287,7 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 int packedLabel = (int)round(region.x * 255.0);
                 int packedAnchor = (int)round(region.a * 255.0);
                 int model = (packedLabel >> 4) | (packedAnchor & 112);
-                if (model > 0 && (packedAnchor & 143) != 128 && region.b >= 0.5)
+                if (model > 0 && model < 120 && (packedAnchor & 143) != 128 && region.b >= 0.5)
                 {
                     int label = packedLabel & 15;
                     float mode = label < _ColorCount ? _SourceLabs[min(label, _ColorCount - 1)].w : 0;

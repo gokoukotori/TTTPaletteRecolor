@@ -181,6 +181,28 @@ namespace TTTPaletteRecolor
             return false;
         }
 
+        // A single bilinear sample skips threads and picks up alternating rows
+        // of a weave when reducing by more than 2x. Filter only the analysis copy.
+        private static void BlitInput(RenderTexture source, RenderTexture destination)
+        {
+            if (source.width <= 2 * destination.width && source.height <= 2 * destination.height)
+            {
+                Graphics.Blit(source, destination);
+                return;
+            }
+
+            int width = Mathf.Max(destination.width, (source.width + 1) / 2);
+            int height = Mathf.Max(destination.height, (source.height + 1) / 2);
+            var half = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            try
+            {
+                half.filterMode = FilterMode.Bilinear;
+                Graphics.Blit(source, half);
+                BlitInput(half, destination);
+            }
+            finally { RenderTexture.ReleaseTemporary(half); }
+        }
+
         internal static Texture2D ReadInput(RenderTexture source, int width, int height)
         {
             var active = RenderTexture.active;
@@ -191,7 +213,7 @@ namespace TTTPaletteRecolor
             {
                 // TTT stores gamma-encoded channel values in a linear-format RenderTexture.
                 GL.sRGBWrite = false;
-                Graphics.Blit(source, rgba8);
+                BlitInput(source, rgba8);
                 RenderTexture.active = rgba8;
                 texture = new Texture2D(width, height, TextureFormat.RGBA32, false, true) { hideFlags = HideFlags.HideAndDontSave };
                 texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
