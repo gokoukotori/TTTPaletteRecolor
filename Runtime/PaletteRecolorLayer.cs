@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using nadena.dev.ndmf;
 using net.rs64.TexTransTool.MultiLayerImage;
@@ -13,6 +14,7 @@ namespace TTTPaletteRecolor
     [Serializable]
     internal struct PaletteMapping
     {
+        internal const int BaseRole = 1;
         internal const int KeepOriginalRole = 4;
         internal const int ManualRole = 5;
         internal const int DetailRole = 6;
@@ -26,6 +28,7 @@ namespace TTTPaletteRecolor
         internal Color Target => target;
         internal float Share => share;
         internal int Role => role;
+        internal bool ChangesColor => role != KeepOriginalRole && source != target;
 
         internal PaletteMapping(Color source, Color target, float share, int role = 0)
         {
@@ -73,6 +76,10 @@ namespace TTTPaletteRecolor
         internal bool KeepHarmonyBase => regionPalette.keepHarmonyBase;
         internal UvIslandId[] SelectedUvIslands => selectedUvIslands ?? Array.Empty<UvIslandId>();
 
+        internal PaletteMapping[] MappingsWithBase() => string.IsNullOrEmpty(PresetId)
+            ? Mappings
+            : PaletteColors.ApplyAutomaticBase(Mappings, BaseColor);
+
         internal void SetSelectedUvIslands(UvIslandId[] islands) => selectedUvIslands = islands;
 
         internal void SetMappings(PaletteMapping[] value, float targetLightness)
@@ -83,7 +90,7 @@ namespace TTTPaletteRecolor
 
         public void GrabBlending(RenderTexture canvas)
         {
-            var mappings = Mappings;
+            var mappings = MappingsWithBase();
             if (!enabled || !PaletteRecolorRenderer.HasChanges(mappings)) return;
 
             var parentCanvas = GetComponentInParent<MultiLayerImageCanvas>();
@@ -107,10 +114,13 @@ namespace TTTPaletteRecolor
                 if (sampledCoverage == null) return;
 
                 input = PaletteRecolorRenderer.ReadInput(canvas, width, height);
-                var islands = UvCoverageMask.CreateIslandMap(parentCanvas, width, height, selectedUvIslands);
+                var seams = new List<(int Left, int Right)>();
+                var drawGroups = new List<int>();
+                var islands = UvCoverageMask.CreateIslandMap(parentCanvas, width, height, selectedUvIslands, seams, drawGroups);
                 var regions = PaletteRegions.Analyze(input.GetPixels32(), width, height, sampledCoverage,
-                    PaletteRecolorRenderer.GetSources(mappings), islands);
+                    PaletteRecolorRenderer.GetSources(mappings), islands, seams, drawGroups);
                 regionMap = PaletteRecolorRenderer.CreateRegionMap(regions, width, height, sampledCoverage);
+                mappings = PaletteColors.AlignSavedShades(regions, mappings);
                 var target = parentCanvas.TargetTexture.SelectTexture;
                 bool padUvEdges = target.filterMode != FilterMode.Point;
                 if (padUvEdges && SelectedUvIslands.Length > 0)
@@ -119,7 +129,7 @@ namespace TTTPaletteRecolor
                     target.wrapModeV == TextureWrapMode.Repeat ? 1f : 0f);
                 result = RenderTexture.GetTemporary(descriptor);
                 PaletteRecolorRenderer.Draw(canvas, result, coverage, regionMap, mappings, Lightness,
-                    padUvEdges ? (allUvCoverage ? allUvCoverage : coverage) : null, repeatAxes);
+                    padUvEdges ? (allUvCoverage ? allUvCoverage : coverage) : null, repeatAxes, regions.Patterns, this);
                 Graphics.CopyTexture(result, canvas);
             }
             finally
@@ -140,12 +150,18 @@ namespace TTTPaletteRecolor
         private static readonly int SourceLabs = Shader.PropertyToID("_SourceLabs");
         private static readonly int TargetLabs = Shader.PropertyToID("_TargetLabs");
         private static readonly int ColorCount = Shader.PropertyToID("_ColorCount");
+        private static readonly int EdgeSources = Shader.PropertyToID("_EdgeSources");
+        private static readonly int EdgeDeltas = Shader.PropertyToID("_EdgeDeltas");
         private static readonly int Lightness = Shader.PropertyToID("_Lightness");
         private static readonly int UvCoverage = Shader.PropertyToID("_UvCoverage");
         private static readonly int UvOccupancy = Shader.PropertyToID("_UvOccupancy");
         private static readonly int PadUvEdges = Shader.PropertyToID("_PadUvEdges");
         private static readonly int RepeatAxes = Shader.PropertyToID("_RepeatAxes");
         private static readonly int Regions = Shader.PropertyToID("_Regions");
+        private static readonly int PatternLight = Shader.PropertyToID("_PatternLight");
+        private static readonly int PatternDark = Shader.PropertyToID("_PatternDark");
+        private static readonly int PatternBase = Shader.PropertyToID("_PatternBase");
+        private static readonly int PatternPair = Shader.PropertyToID("_PatternPair");
 
         internal static (int width, int height) AnalysisDimensions(int width, int height)
         {
@@ -160,7 +176,7 @@ namespace TTTPaletteRecolor
         {
             foreach (var mapping in mappings)
             {
-                if (mapping.Role != PaletteMapping.KeepOriginalRole && mapping.Source != mapping.Target) return true;
+                if (mapping.ChangesColor) return true;
             }
             return false;
         }
@@ -199,7 +215,23 @@ namespace TTTPaletteRecolor
         {
             var pixels = new Color32[regions.Labels.Length];
             for (int i = 0; i < pixels.Length; i++)
-                pixels[i] = new Color32(regions.Labels[i], regions.Strength[i], coverage[i], 255);
+            {
+                // B keeps UV coverage in the high bit and either a shade weight or tied labels below it.
+                byte mask = coverage[i] == 0 ? (byte)0 : (byte)(128 | (regions.ShadeWeights?[i] ?? 0));
+                // Spare bits in R (4..7) and A (4..6) carry the print or edge model. Keep the
+                // original label and shade anchor intact for manual colours and outliers.
+                int model = regions.EdgePairs?[i] ?? 0;
+                if (model == 0) model = regions.Patterns?.ModelAt(i) ?? 0;
+                byte label = (byte)((regions.Labels[i] & 15) | ((model & 15) << 4));
+                byte anchor = (byte)((regions.ShadeAnchors?[i] ?? 0) | (model & 112));
+                if (model == 0 && anchor == 0 && mask != 0 && regions.Ties != null &&
+                    regions.Ties[i].Others != 0 && regions.Strength[i] < byte.MaxValue)
+                {
+                    label = regions.Ties[i].Closest;
+                    mask = (byte)(128 | regions.Ties[i].Others);
+                }
+                pixels[i] = new Color32(label, regions.Strength[i], mask, anchor);
+            }
 
             var map = new Texture2D(width, height, TextureFormat.RGBA32, false, true)
             {
@@ -222,7 +254,8 @@ namespace TTTPaletteRecolor
         }
 
         internal static void Draw(Texture source, RenderTexture destination, Texture coverage, Texture regionMap,
-            PaletteMapping[] mappings, float lightness, Texture uvOccupancy = null, Vector2 repeatAxes = default)
+            PaletteMapping[] mappings, float lightness, Texture uvOccupancy = null, Vector2 repeatAxes = default,
+            PalettePatterns patterns = null, PaletteRecolorLayer palette = null)
         {
             var previous = RenderTexture.active;
             var srgbWrite = GL.sRGBWrite;
@@ -244,15 +277,44 @@ namespace TTTPaletteRecolor
                 material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
                 var fromLabs = new Vector4[PaletteColors.MaxColors];
                 var toLabs = new Vector4[PaletteColors.MaxColors];
+                var edgeSources = new Vector4[PaletteColors.MaxColors];
+                var edgeDeltas = new Vector4[PaletteColors.MaxColors];
                 var count = Mathf.Min(mappings.Length, PaletteColors.MaxColors);
                 for (int i = 0; i < count; i++)
                 {
                     fromLabs[i] = PaletteColors.ToLab(mappings[i].Source);
-                    fromLabs[i].w = mappings[i].Role != PaletteMapping.KeepOriginalRole && mappings[i].Source != mappings[i].Target ? 1f : 0f;
+                    bool changes = mappings[i].ChangesColor;
+                    // Automatic rows use 0/1, explicit rows use -1/2 (unchanged/changed).
+                    fromLabs[i].w = mappings[i].Role == 0 ? (changes ? 1f : 0f) : (changes ? 2f : -1f);
                     toLabs[i] = PaletteColors.ToLab(mappings[i].Target);
+                    edgeSources[i] = mappings[i].Source;
+                    if (changes)
+                    {
+                        // W names the other active mappings that agree on this target.
+                        byte sameTarget = 0;
+                        for (int j = 0; j < count; j++)
+                            if (j != i && mappings[j].ChangesColor && mappings[j].Target == mappings[i].Target)
+                                sameTarget |= PaletteRegions.OtherColorBit(i, j);
+                        toLabs[i].w = sameTarget;
+                        edgeDeltas[i] = PaletteColors.EffectiveColor(fromLabs[i], toLabs[i], lightness) - mappings[i].Source;
+                    }
                 }
                 material.SetVectorArray(SourceLabs, fromLabs);
                 material.SetVectorArray(TargetLabs, toLabs);
+                material.SetVectorArray(EdgeSources, edgeSources);
+                material.SetVectorArray(EdgeDeltas, edgeDeltas);
+                if (patterns != null && palette && !string.IsNullOrEmpty(palette.PresetId))
+                {
+                    Vector4 primary = PaletteColors.ToLab(palette.BaseColor);
+                    primary.w = 1;
+                    material.SetVector(PatternBase, primary);
+                    Vector4 pair = PaletteColors.ToLab(palette.SecondaryColor);
+                    pair.w = patterns.PrintCount;
+                    material.SetVector(PatternPair, pair);
+                    material.SetVectorArray(PatternLight, patterns.Light);
+                    material.SetVectorArray(PatternDark, patterns.Dark);
+                }
+                else material.SetVector(PatternBase, Vector4.zero);
                 material.SetInt(ColorCount, count);
                 material.SetFloat(Lightness, Mathf.Clamp01(lightness));
                 material.SetTexture(UvCoverage, coverage);

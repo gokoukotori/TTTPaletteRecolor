@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
 using nadena.dev.ndmf.preview;
 using net.rs64.TexTransTool.MultiLayerImage;
 using UnityEditor;
@@ -64,6 +67,8 @@ namespace TTTPaletteRecolor.Editor
         private Texture2D inputMask;
         private byte[] inputCoverage;
         private int[] inputIslands;
+        private readonly List<(int Left, int Right)> inputSeams = new();
+        private readonly List<int> inputDrawGroups = new();
         private PaletteRegions.Analysis inputAnalysis;
         private Texture2D inputRegions;
         private Texture2D before;
@@ -73,6 +78,7 @@ namespace TTTPaletteRecolor.Editor
         private double analyzeAfter;
         private double initializationDeadline;
         private bool analysisPending;
+        private CancellationTokenSource partSearch;
 
         private PaletteRecolorLayer Layer => (PaletteRecolorLayer)target;
         private bool IsGeneratedPalette => presetId == GeneratedPaletteId;
@@ -140,6 +146,7 @@ namespace TTTPaletteRecolor.Editor
 
         private void OnDisable()
         {
+            CancelPartSearch();
             Undo.undoRedoPerformed -= OnUndo;
             EditorApplication.hierarchyChanged -= ScheduleAnalysis;
             EditorApplication.projectChanged -= ScheduleAnalysis;
@@ -152,6 +159,7 @@ namespace TTTPaletteRecolor.Editor
         {
             if (!target) return;
 
+            CancelPartSearch();
             ReloadLayerChanges();
             RefreshScenePreview();
         }
@@ -286,7 +294,7 @@ namespace TTTPaletteRecolor.Editor
 
             EditorGUILayout.LabelField("対象  " + parent.name, EditorStyles.miniLabel);
             uvSelection.Draw(canvas, before, Layer.SelectedUvIslands, UvSelectionMatches() ? inputCoverage : null, analysisPending,
-                ToggleUvIsland, ClearUvIslandSelection);
+                ToggleUvIsland, ClearUvIslandSelection, partSearch != null, FindOrCancelParts);
             if (analysisPending)
                 EditorGUILayout.LabelField("UV から代表色を抽出しています…", EditorStyles.miniLabel);
 
@@ -418,9 +426,13 @@ namespace TTTPaletteRecolor.Editor
 
             if (inputRegions) DestroyImmediate(inputRegions);
             inputRegions = null;
-            inputIslands = mask ? UvCoverageMask.CreateIslandMap(canvas, input.width, input.height, selection) : null;
+            inputSeams.Clear();
+            inputDrawGroups.Clear();
+            inputIslands = mask ? UvCoverageMask.CreateIslandMap(canvas, input.width, input.height, selection,
+                inputSeams, inputDrawGroups) : null;
             inputAnalysis = mask
-                ? PaletteRegions.Analyze(inputPixels, input.width, input.height, coverage, islandMap: inputIslands)
+                ? PaletteRegions.Analyze(inputPixels, input.width, input.height, coverage, islandMap: inputIslands,
+                    seamTexels: inputSeams, drawGroups: inputDrawGroups)
                 : null;
             sources = inputAnalysis?.Sources ?? Array.Empty<PaletteColors.SourceColor>();
             if (sources.Length > 0)
@@ -456,6 +468,60 @@ namespace TTTPaletteRecolor.Editor
             if (coverageChanged && previousMappings.Length > 0) RefreshScenePreview();
         }
 
+        private void FindOrCancelParts()
+        {
+            if (partSearch != null) CancelPartSearch();
+            else _ = FindSimilarParts();
+        }
+
+        private void CancelPartSearch()
+        {
+            partSearch?.Cancel();
+            partSearch = null;
+        }
+
+        internal async Task FindSimilarParts()
+        {
+            if (!input || analysisPending || partSearch != null || Layer.SelectedUvIslands.Length == 0) return;
+            var canvas = FindCanvas(Layer.transform.parent);
+            var selection = (UvIslandId[])Layer.SelectedUvIslands.Clone();
+            using var search = new CancellationTokenSource();
+            partSearch = search;
+            message = null;
+            try
+            {
+                DinoFeatures.CheckModel();
+                var texture = canvas.TargetTexture.SelectTexture;
+                var pixels = inputPixels;
+                var parts = new PalettePartMask(canvas, input.width, input.height, pixels);
+                var features = await DinoFeatures.Extract(canvas, input, pixels, parts, search.Token);
+                if (search.IsCancellationRequested || !target || !selection.AsSpan().SequenceEqual(Layer.SelectedUvIslands)) return;
+                if (!canvas || canvas != FindCanvas(Layer.transform.parent) || texture != canvas.TargetTexture.SelectTexture ||
+                    analysisPending || !input || !parts.Matches(canvas) ||
+                    (!ReferenceEquals(pixels, inputPixels) && !System.Linq.Enumerable.SequenceEqual(pixels, inputPixels)))
+                {
+                    SetMessage("解析中に対象が変わったため、UV 選択を保持しました。再度解析してください。", MessageType.Info);
+                    return;
+                }
+                var updated = parts.Expand(selection, features);
+                partSearch = null;
+                if (updated.Length > selection.Length)
+                    ChangeUvSelection(updated);
+                else
+                    SetMessage("追加できる類似部位が見つかりませんでした。", MessageType.Info);
+            }
+            catch (Exception ex)
+            {
+                if (!search.IsCancellationRequested)
+                    SetMessage("DINOv3 で解析できませんでした。 " + ex.GetBaseException().Message, MessageType.Warning);
+            }
+            finally
+            {
+                if (partSearch == search) partSearch = null;
+                if (target) Repaint();
+            }
+        }
+
         internal void ToggleUvIsland(UvIslandId island)
         {
             var selection = Layer.SelectedUvIslands;
@@ -482,6 +548,7 @@ namespace TTTPaletteRecolor.Editor
 
         private void ChangeUvSelection(UvIslandId[] selection)
         {
+            CancelPartSearch();
             Undo.IncrementCurrentGroup();
             Undo.RegisterCompleteObjectUndo(Layer, "UV アイランドの選択を変更");
             Layer.SetSelectedUvIslands(selection);
@@ -592,6 +659,8 @@ namespace TTTPaletteRecolor.Editor
 
         internal void SelectPreset(PalettePreset preset)
         {
+            if (string.IsNullOrEmpty(presetId) && Layer.Mappings.Length == 0)
+                lightness = 1f;
             mode = LibraryTab;
             SetFixedPalette(preset.Id, preset.Base, preset.Secondary, preset.Accent, preset.Detail);
         }
@@ -760,15 +829,20 @@ namespace TTTPaletteRecolor.Editor
             Texture2D savedRegionMap = null;
             try
             {
-                var mappings = Layer.Mappings;
-                if (inputMask && PaletteRecolorRenderer.HasChanges(mappings) && !SourcesMatch(mappings))
+                var mappings = Layer.MappingsWithBase();
+                var analysis = inputAnalysis;
+                if (inputMask && PaletteRecolorRenderer.HasChanges(mappings))
                 {
-                    var analysis = PaletteRegions.Analyze(inputPixels, input.width, input.height, inputCoverage,
-                        PaletteRecolorRenderer.GetSources(mappings), inputIslands);
-                    savedRegionMap = PaletteRecolorRenderer.CreateRegionMap(analysis, input.width, input.height, inputCoverage);
+                    if (!SourcesMatch(mappings))
+                    {
+                        analysis = PaletteRegions.Analyze(inputPixels, input.width, input.height, inputCoverage,
+                            PaletteRecolorRenderer.GetSources(mappings), inputIslands, inputSeams, inputDrawGroups);
+                        savedRegionMap = PaletteRecolorRenderer.CreateRegionMap(analysis, input.width, input.height, inputCoverage);
+                    }
+                    mappings = PaletteColors.AlignSavedShades(analysis, mappings);
                 }
                 PaletteRecolorRenderer.Draw(input, result, inputMask, savedRegionMap ? savedRegionMap : inputRegions,
-                    mappings, Layer.Lightness);
+                    mappings, Layer.Lightness, patterns: analysis?.Patterns, palette: Layer);
                 RenderTexture.active = result;
                 display = MakeDisplayTexture(input.width, input.height);
                 display.ReadPixels(new Rect(0, 0, input.width, input.height), 0, 0, false);
@@ -882,6 +956,8 @@ namespace TTTPaletteRecolor.Editor
             inputPixels = null;
             inputCoverage = null;
             inputIslands = null;
+            inputSeams.Clear();
+            inputDrawGroups.Clear();
             inputAnalysis = null;
         }
     }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace TTTPaletteRecolor
@@ -9,13 +10,26 @@ namespace TTTPaletteRecolor
         private const int Outside = int.MinValue;
         private const float Edge = 0.010f;
         private const float WideEdge = 0.020f;
+        private const float GentleStep = 0.005f;
+        private const int MinimumGradientSamples = 3;
         private const byte RightEdge = 1;
         private const byte UpperEdge = 2;
         private const byte Neutral = 4;
+        private const byte TransitionVisited = 8;
         private const float SeparateColor = 0.021f;
         private const float MinimumShare = 0.0015f;
         private const float CloseMatch = 0.055f;
         private const float DistinctMatch = 0.018f;
+        private const float ExactMatch = 0.010f;
+        private const float MinimumShadeChroma = 0.035f;
+        private const float ShadeHueRange = 12f;
+        private const float ShadeHueAdvantage = 10f;
+        private const float NeutralShadeLightnessRange = 0.14f;
+        private const float NeutralShadeChromaRange = 0.018f;
+        private const byte SharedShade = 128;
+        private const int PreserveTrim = -1;
+        private const float SeamHueRange = 32f;
+        private const int StitchRadius = 2;
 
         internal sealed class Analysis
         {
@@ -24,6 +38,28 @@ namespace TTTPaletteRecolor
             internal readonly byte[] Strength;
             internal readonly float[] Shares;
             internal readonly float[,] Boundaries;
+            internal (byte Closest, byte Others)[] Ties;
+            internal byte[] ShadeAnchors;
+            internal byte[] ShadeWeights;
+            internal byte[] EdgePairs;
+            internal PalettePatterns Patterns;
+
+            internal bool TrySetShadeWeight(int index, float weight)
+            {
+                int encoded = Mathf.RoundToInt(127f * weight);
+                if (encoded <= 0) return false;
+                ShadeWeights ??= new byte[Labels.Length];
+                ShadeWeights[index] = (byte)encoded;
+                return true;
+            }
+
+            internal void SetSharedShade(int index, int label, float weight)
+            {
+                if ((ShadeAnchors?[index] ?? 0) != 0 || !TrySetShadeWeight(index, weight)) return;
+                ShadeAnchors ??= new byte[Labels.Length];
+                // The zero index with the shared flag means neutral trim next to a colored face.
+                ShadeAnchors[index] = (byte)(SharedShade | (label + 1));
+            }
 
             internal Analysis(PaletteColors.SourceColor[] sources, int length)
             {
@@ -46,10 +82,51 @@ namespace TTTPaletteRecolor
             internal byte Label;
             internal byte AlternateLabel;
             internal byte Strength;
+            internal byte ShadeLabel;
+            internal int GradientSamples;
+            internal int ShadeSeamSamples;
+            internal int SeamSamples;
+            internal byte SeamAnchor;
+            internal byte AdjacentAnchor;
+            internal (byte Closest, byte Others) Tie;
+            internal int AdjacentSamples;
+        }
+
+        private struct ColorMatches
+        {
+            internal int Closest;
+            internal int RunnerUp;
+            internal float Best;
+            internal float Second;
+
+            internal static ColorMatches Empty => new()
+            {
+                Closest = -1,
+                RunnerUp = -1,
+                Best = float.PositiveInfinity,
+                Second = float.PositiveInfinity
+            };
+
+            internal void Consider(int index, float distance)
+            {
+                if (distance < Best)
+                {
+                    Second = Best;
+                    RunnerUp = Closest;
+                    Best = distance;
+                    Closest = index;
+                }
+                else if (distance < Second)
+                {
+                    Second = distance;
+                    RunnerUp = index;
+                }
+            }
         }
 
         internal static Analysis Analyze(Color32[] pixels, int width, int height, byte[] coverage,
-            PaletteColors.SourceColor[] sources = null, int[] islandMap = null)
+            PaletteColors.SourceColor[] sources = null, int[] islandMap = null,
+            IReadOnlyList<(int Left, int Right)> seamTexels = null, IReadOnlyList<int> drawGroups = null)
         {
             if (pixels == null || width <= 0 || height <= 0 || (long)width * height != pixels.Length ||
                 (coverage != null && coverage.Length != pixels.Length) ||
@@ -90,7 +167,7 @@ namespace TTTPaletteRecolor
             {
                 int index = y * width + x;
                 if (parents[index] == Outside) continue;
-                // A smooth painted transition must not connect colored fabric to white trim.
+                // Keep neutral trim separate from colored fabric when assigning representative colors.
                 if (x + 1 < width && SameIsland(index, index + 1, parents, islandMap) &&
                     ((edges[index] ^ edges[index + 1]) & Neutral) == 0 &&
                     !HasEdgeSupport(index, 1, width, y, height, RightEdge, edges, parents, islandMap))
@@ -161,11 +238,13 @@ namespace TTTPaletteRecolor
             }
 
             var anchoredArea = new float[count];
+            bool hasShadeMatches = false;
             for (int i = 0; i < length; i++)
             {
                 ref Region region = ref regions[i];
                 if (region.RepresentativeArea <= 0f) continue;
-                Assign(ref region, keys, related);
+                Assign(ref region, keys, tones, related);
+                hasShadeMatches |= region.ShadeLabel != Unknown;
                 if (region.AlternateLabel == Unknown && region.Strength > 0)
                     anchoredArea[region.Label] += region.Area * (region.Strength / 255f);
             }
@@ -196,6 +275,13 @@ namespace TTTPaletteRecolor
             {
                 if (parents[i] == Outside) continue;
                 ref Region region = ref regions[RootOf(parents, i)];
+                // Keep ambiguous candidates out of the palette statistics. Their targets
+                // can change without rebuilding the inspector's cached region map.
+                if (region.Tie.Others != 0)
+                {
+                    result.Ties ??= new (byte, byte)[length];
+                    result.Ties[i] = region.Tie;
+                }
                 if (region.Strength == 0) continue;
                 result.Labels[i] = region.Label;
                 result.Strength[i] = region.Strength;
@@ -211,7 +297,715 @@ namespace TTTPaletteRecolor
                 if (y + 1 < height && SameIsland(index, index + width, parents, islandMap))
                     CountBoundary(result, index, index + width);
             }
+
+            // Fill shaded portions after measuring the palette's source areas and boundaries,
+            // so refinement cannot change which target colors were chosen for the swatches.
+            if (hasShadeMatches)
+            {
+                for (int i = 0; i < length; i++)
+                {
+                    if (parents[i] == Outside) continue;
+                    ref Region region = ref regions[RootOf(parents, i)];
+                    if (region.RepresentativeArea <= 0f || region.ShadeLabel == Unknown ||
+                        region.Strength == byte.MaxValue) continue;
+                    result.Labels[i] = region.ShadeLabel;
+                    result.Strength[i] = byte.MaxValue;
+                }
+            }
+            bool hasGradients = FindStrengthTransitions(result, lab, width, height, edges, parents, islandMap, regions);
+            FindNeutralShadeAnchors(result, lab, width, height, parents, islandMap, regions, tones, seamTexels);
+            if (islandMap != null)
+                FindSharedShades(result, lab, parents, islandMap, width, tones, seamTexels, drawGroups);
+            if (count >= 2)
+                FindEdgePairs(result, pixels, width, height, parents, islandMap);
+            if (hasGradients)
+                ApplyGradientTints(result, lab, parents, regions, seamTexels);
             return result;
+        }
+
+        // Resolve narrow antialiased transitions after palette extraction. A mixed
+        // texel may be unassigned or even classified as a third, unrelated swatch.
+        private static void FindEdgePairs(Analysis result, Color32[] pixels, int width, int height,
+            int[] parents, int[] islandMap)
+        {
+            static Vector3 Rgb(Color c) => new Vector3(c.r, c.g, c.b);
+            var colors = Array.ConvertAll(result.Sources, source => Rgb(source.Color));
+            var stable = new byte[pixels.Length]; // label + 1, zero for possible mixtures
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                int anchor = result.ShadeAnchors?[i] ?? 0;
+                if (parents[i] == Outside || (islandMap != null && islandMap[i] < 0) ||
+                    anchor == SharedShade || (result.Patterns?.ModelAt(i) ?? 0) != 0)
+                {
+                    stable[i] = Unknown;
+                    continue;
+                }
+                // An antialiased sample may look like a gray swatch even though
+                // its face uses the full tint of the surrounding cloth.
+                bool inherited = anchor > SharedShade && result.ShadeWeights?[i] == 127;
+                int label = inherited ? (anchor & 127) - 1 : result.Labels[i];
+                if (label != Unknown && (inherited || result.Strength[i] >= 210) &&
+                    (Rgb(pixels[i]) - colors[label]).sqrMagnitude <= 0.12f * 0.12f)
+                    stable[i] = (byte)(label + 1);
+            }
+
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int i = y * width + x;
+                if (stable[i] == 0 || stable[i] == Unknown) continue;
+                if (y > 0 && y + 2 < height)
+                {
+                    // An oblique edge or a corner may have no clean pair along an axis.
+                    if (x > 0 && x + 2 < width && stable[i + width + 1] != stable[i])
+                        Check(i, width + 1, Math.Min(width - x, height - y));
+                    if (x > 1 && x + 1 < width && stable[i + width - 1] != stable[i])
+                        Check(i, width - 1, Math.Min(x + 1, height - y));
+                }
+                if (x > 0 && x + 2 < width && stable[i + 1] != stable[i]) Check(i, 1, width - x);
+                if (y > 0 && y + 2 < height && stable[i + width] != stable[i]) Check(i, width, height - y);
+            }
+
+            void Check(int start, int step, int remaining)
+            {
+                // Two supporting samples on each side, within the same UV island.
+                // Also tag a sharp edge: its mixed pixels may only exist at full size.
+                if (stable[start - step] != stable[start] || !SameIsland(start, start - step, parents, islandMap)) return;
+                for (int distance = 1; distance <= 4 && distance + 1 < remaining; distance++)
+                {
+                    int end = start + distance * step;
+                    if (stable[end] == Unknown || !SameIsland(start, end, parents, islandMap)) return;
+                    // A lone sample can coincide with another swatch by chance.
+                    if (stable[end] == 0 || stable[end + step] != stable[end]) continue;
+                    if (stable[end] == stable[start] || !SameIsland(start, end + step, parents, islandMap)) return;
+
+                    int a = stable[start] - 1, b = stable[end] - 1;
+                    Vector3 axis = colors[b] - colors[a];
+                    float length2 = axis.sqrMagnitude;
+                    if (length2 < 0.25f * 0.25f) return;
+                    float previous = 0;
+                    for (int j = start + step; j < end; j += step)
+                    {
+                        Vector3 offset = Rgb(pixels[j]) - colors[a];
+                        float t = Vector3.Dot(offset, axis) / length2;
+                        if (t < previous || t > 1f || (offset - axis * t).sqrMagnitude > 0.05f * 0.05f) return;
+                        previous = t;
+                    }
+
+                    // Model IDs 1..64 are prints. Two ordered, distinct 3-bit
+                    // labels use 65..119 and leave the ordinary region data intact.
+                    byte pair = (byte)(64 | (Math.Min(a, b) << 3) | Math.Max(a, b));
+                    result.EdgePairs ??= new byte[pixels.Length];
+                    for (int j = start; j <= end; j += step) result.EdgePairs[j] = pair;
+                    return;
+                }
+            }
+        }
+
+        private struct IslandShades
+        {
+            internal int Area;
+            internal int Runs;
+            internal int Chromatic;
+            internal int Main;
+            internal int MainSeed;
+            internal int Related;
+            internal int Dominant;
+            internal int DominantArea;
+
+            // Horizontal and vertical runs estimate how much interior is available for stitch detection.
+            internal bool HasStitchInterior => Area >= 4 * StitchRadius * Runs;
+
+            // A shaded panel may contain the base color only along its highlighted edge.
+            // Require a real patch of that color and a nearly uniform panel in that case.
+            internal bool IsFabric => Main > Area * 0.5f ||
+                (Main >= Mathf.Max(16, Area * 0.04f) && Related >= Area * 0.85f);
+        }
+
+        private static void FindSharedShades(Analysis result, Vector3[] lab, int[] parents, int[] islandMap,
+            int width, Vector3[] tones, IReadOnlyList<(int Left, int Right)> seams, IReadOnlyList<int> drawGroups)
+        {
+            int islandCount = 0;
+            foreach (int island in islandMap)
+                islandCount = Mathf.Max(islandCount, island + 1);
+            var islands = new IslandShades[islandCount];
+            int main = 0;
+            for (int label = 1; label < tones.Length; label++)
+                if (result.Shares[label] > result.Shares[main]) main = label;
+            bool neutralBase = PaletteColors.IsNeutral(tones[main]);
+            var counts = new int[islands.Length, tones.Length];
+            for (int i = 0; i < islandMap.Length; i++)
+            {
+                int island = islandMap[i];
+                if (island < 0 || parents[i] == Outside) continue;
+                ref var info = ref islands[island];
+                info.Area++;
+                if (i % width == 0 || !SameIsland(i, i - 1, parents, islandMap)) info.Runs++;
+                if (i < width || !SameIsland(i, i - width, parents, islandMap)) info.Runs++;
+                if (lab[i].y * lab[i].y + lab[i].z * lab[i].z >= MinimumShadeChroma * MinimumShadeChroma)
+                    info.Chromatic++;
+                int label = result.Labels[i];
+                if (label == main)
+                {
+                    if (info.Main == 0 || Mathf.Abs(lab[i].x - tones[main].x) <
+                        Mathf.Abs(lab[info.MainSeed].x - tones[main].x)) info.MainSeed = i;
+                    info.Main++;
+                }
+                if (label != Unknown && ++counts[island, label] > info.DominantArea)
+                {
+                    info.Dominant = label;
+                    info.DominantArea = counts[island, label];
+                }
+                if (neutralBase && FabricWeight(lab[i], tones[main]) >= 0.9f) info.Related++;
+            }
+            if (neutralBase)
+                FindFabricShadeAnchors(result, lab, parents, islandMap, islands, width, tones, main);
+            if (seams != null && seams.Count > 0)
+                FindChromaticSeams(result, lab, parents, islandMap, islands, tones, seams, counts);
+            if (neutralBase)
+            {
+                FindSmallPartShades(result, lab, parents, islandMap, islands, width, main);
+                if (drawGroups != null && drawGroups.Count >= islandCount && result.ShadeWeights != null)
+                    FindLiningShades(result, lab, islandMap, islands, drawGroups, tones, main);
+            }
+            result.Patterns = PalettePatterns.Analyze(lab, width, islandMap, islandCount, seams,
+                PaletteColors.ToLab(result.Sources[main].Color));
+        }
+
+        private static void FindLiningShades(Analysis result, Vector3[] lab, int[] islandMap,
+            IslandShades[] islands, IReadOnlyList<int> drawGroups, Vector3[] tones, int main)
+        {
+            // A lining can be a solid, disconnected panel. Only infer its fabric within
+            // the same mesh draw, where the main swatch covers most of the surface.
+            var totals = new Dictionary<int, (int Area, int Main)>();
+            for (int id = 0; id < islands.Length; id++)
+            {
+                int group = drawGroups[id];
+                totals.TryGetValue(group, out var sum);
+                totals[group] = (sum.Area + islands[id].Area, sum.Main + islands[id].Main);
+            }
+
+            var candidates = new bool[islands.Length];
+            var support = new Dictionary<(int Group, int Shade), int>();
+            for (int id = 0; id < islands.Length; id++)
+            {
+                int group = drawGroups[id];
+                ref var panel = ref islands[id];
+                var sum = totals[group];
+                if (group < 0 || sum.Main <= sum.Area / 2 || panel.Area < sum.Area * 0.1f ||
+                    !panel.HasStitchInterior || panel.DominantArea != panel.Area || panel.Related != panel.Area) continue;
+                var shade = tones[panel.Dominant];
+                float gap = tones[main].x - shade.x;
+                if (!PaletteColors.IsNeutral(shade) || gap < 0.02f || gap > NeutralShadeLightnessRange) continue;
+                candidates[id] = true;
+                support.TryAdd((group, panel.Dominant), 0);
+            }
+            if (support.Count == 0) return;
+
+            // Require several matching texels per panel and count each panel only once.
+            // Collect all votes before applying any fallback so linings cannot vote for each other.
+            const int minShadowSamples = 4;
+            int fabricAnchor = SharedShade | (main + 1);
+            var sources = Array.ConvertAll(result.Sources, source => PaletteColors.ToLab(source.Color));
+            var matches = new int[islands.Length, tones.Length];
+            for (int i = 0; i < islandMap.Length; i++)
+            {
+                int id = islandMap[i], label = result.Labels[i];
+                if (id < 0 || label == Unknown || label == main) continue;
+                if (result.Strength[i] != byte.MaxValue || (lab[i] - sources[label]).sqrMagnitude > ExactMatch * ExactMatch)
+                {
+                    candidates[id] = false;
+                    continue;
+                }
+                if (result.ShadeAnchors[i] != fabricAnchor || result.ShadeWeights[i] != 127 ||
+                    islands[id].Main <= islands[id].Area / 2) continue;
+                if (++matches[id, label] != minShadowSamples) continue;
+                var key = (drawGroups[id], label);
+                if (support.TryGetValue(key, out int count)) support[key] = count + 1;
+            }
+            for (int id = 0; id < islands.Length; id++)
+                if (candidates[id] && support[(drawGroups[id], islands[id].Dominant)] < 2) candidates[id] = false;
+
+            // An unweighted anchor only fills automatic swatches left at their original color.
+            for (int i = 0; i < islandMap.Length; i++)
+            {
+                int id = islandMap[i];
+                if (id >= 0 && candidates[id] && result.Labels[i] != Unknown && result.ShadeAnchors[i] == 0)
+                    result.ShadeAnchors[i] = (byte)(main + 1);
+            }
+        }
+
+        private static void FindSmallPartShades(Analysis result, Vector3[] lab, int[] parents, int[] islandMap,
+            IslandShades[] islands, int width, int main)
+        {
+            // A small relief can have too little interior for stitch detection. Require a compact,
+            // neutral part dominated by the base, then follow only connected, gradual shading.
+            var pending = new Queue<int>();
+            foreach (var info in islands)
+            {
+                if (info.HasStitchInterior || info.Area < 2 * StitchRadius * info.Runs ||
+                    info.Main <= info.Area / 2 || info.Main == info.Area ||
+                    info.Chromatic != 0 || info.Related != info.Area) continue;
+
+                Visit(info.MainSeed, info.MainSeed);
+                while (pending.Count > 0)
+                {
+                    int i = pending.Dequeue();
+                    int x = i % width;
+                    if (x > 0) Visit(i, i - 1);
+                    if (x + 1 < width) Visit(i, i + 1);
+                    if (i >= width) Visit(i, i - width);
+                    if (i + width < lab.Length) Visit(i, i + width);
+                }
+            }
+
+            void Visit(int from, int to)
+            {
+                // Existing seam and trim anchors also stop propagation.
+                if ((result.ShadeAnchors?[to] ?? 0) != 0 || !SameIsland(from, to, parents, islandMap)) return;
+                float distance = (lab[from] - lab[to]).sqrMagnitude;
+                if (distance > CloseMatch * CloseMatch) return;
+                // A larger step must continue a ramp on at least one side. The last
+                // sample of a rounded edge often has no neighbor beyond it.
+                if (distance > Edge * Edge && !Continues(from, to) && !Continues(to, from)) return;
+                result.SetSharedShade(to, main, 1f);
+                pending.Enqueue(to);
+            }
+
+            bool Continues(int from, int to)
+            {
+                int step = to - from;
+                int next = to + step;
+                if ((uint)next >= (uint)lab.Length || (Mathf.Abs(step) == 1 && next / width != to / width) ||
+                    !SameIsland(to, next, parents, islandMap)) return false;
+                var change = lab[to] - lab[from];
+                return Vector3.Dot(change, lab[next] - lab[to]) >= 0.25f * change.sqrMagnitude;
+            }
+        }
+
+        private enum Neighbor { Other, Edge, Fabric }
+
+        private static void FindFabricShadeAnchors(Analysis result, Vector3[] lab, int[] parents, int[] islandMap,
+            IslandShades[] islands, int width, Vector3[] tones, int main)
+        {
+            for (int i = 0; i < islandMap.Length; i++)
+            {
+                int island = islandMap[i];
+                if (island < 0 || parents[i] == Outside) continue;
+                ref var info = ref islands[island];
+                // On thin UV strips an intentional border can occupy the entire seam search area.
+                if (!info.HasStitchInterior) continue;
+                if (!info.IsFabric)
+                {
+                    // A small white reflection on a different panel can resemble the base.
+                    // Only follow its local swatch if the highlight retains the panel's tone.
+                    if (info.Main < info.Area * 0.1f && info.DominantArea >= info.Area * 0.4f &&
+                        (result.Labels[i] == main || result.Labels[i] == Unknown) &&
+                        lab[i].x > tones[info.Dominant].x)
+                    {
+                        var pixel = PaletteColors.ToLch(lab[i]);
+                        var local = tones[info.Dominant];
+                        if (PaletteColors.IsNeutral(local) ? PaletteColors.IsNeutral(pixel) :
+                            pixel.y >= 0.015f && Mathf.Abs(Mathf.DeltaAngle(pixel.z, local.z)) <= 45f)
+                            result.SetSharedShade(i, info.Dominant, 1f);
+                    }
+                    continue;
+                }
+                float weight = FabricWeight(lab[i], tones[main]);
+                // Keep the seam fallback for untinted shadows. When the panel agrees, also
+                // record its continuous fabric weight, without boosting stitches or trim.
+                if (result.ShadeAnchors?[i] == main + 1)
+                {
+                    result.TrySetShadeWeight(i, weight);
+                    continue;
+                }
+                // Use the panel tint on fine dark seams while retaining their contrast.
+                if (weight < 1f && lab[i].x < tones[main].x - 0.08f && lab[i].x > tones[main].x - 0.55f &&
+                    lab[i].y * lab[i].y + lab[i].z * lab[i].z < 0.065f * 0.065f)
+                {
+                    int x = i % width;
+                    if (IsStitch(i, 1, x, width - x - 1) || IsStitch(i, width, i / width, (lab.Length - i - 1) / width))
+                        weight = 1f;
+                }
+                result.SetSharedShade(i, main, weight);
+            }
+
+            bool IsStitch(int i, int step, int before, int after)
+            {
+                // Accept a dark line surrounded by fabric or at its outer UV edge.
+                // Never sample pixels beyond the edge.
+                var left = Support(i, -step, before);
+                var right = Support(i, step, after);
+                return (left == Neighbor.Fabric && right != Neighbor.Other) ||
+                       (right == Neighbor.Fabric && left == Neighbor.Edge);
+            }
+
+            Neighbor Support(int i, int step, int available)
+            {
+                for (int offset = 1; offset <= StitchRadius; offset++)
+                {
+                    int j = i + step * offset;
+                    if (offset > available || !SameIsland(i, j, parents, islandMap)) return Neighbor.Edge;
+                    if (FabricWeight(lab[j], tones[main]) >= 0.9f) return Neighbor.Fabric;
+                }
+                return Neighbor.Other;
+            }
+        }
+
+        private static float FabricWeight(Vector3 pixel, Vector3 tone)
+        {
+            // Taper the correction across the original gradient. A binary decision here
+            // turns adjacent 8-bit shades into different palette colors.
+            float lightness = Mathf.Abs(pixel.x - tone.x);
+            float chroma = Mathf.Sqrt(pixel.y * pixel.y + pixel.z * pixel.z);
+            return Mathf.SmoothStep(1f, 0f, Mathf.InverseLerp(0.16f, 0.25f, lightness)) *
+                   Mathf.SmoothStep(1f, 0f, Mathf.InverseLerp(MinimumShadeChroma, 0.05f, chroma));
+        }
+
+        internal static bool MatchingSeamTones(Vector3 x, Vector3 y) =>
+            Mathf.Min(x.y, y.y) >= MinimumShadeChroma &&
+            Mathf.Abs(Mathf.DeltaAngle(x.z, y.z)) <= SeamHueRange &&
+            Mathf.Abs(x.x - y.x) <= 0.33f && Mathf.Min(x.y, y.y) >= 0.4f * Mathf.Max(x.y, y.y);
+
+        private static void FindChromaticSeams(Analysis result, Vector3[] lab, int[] parents, int[] islandMap,
+            IslandShades[] islands, Vector3[] tones, IReadOnlyList<(int Left, int Right)> seams, int[,] counts)
+        {
+            // Only relax the hue tolerance for different faces joined by real mesh edges.
+            // Count all samples, including neutral trim, against the required agreement.
+            var votes = new Dictionary<(int A, int B), (int Matches, int Total)>();
+            foreach (var (left, right) in seams)
+            {
+                int a = islandMap[left], b = islandMap[right];
+                if (a < 0 || b < 0 || a == b || parents[left] == Outside || parents[right] == Outside) continue;
+                var pair = a < b ? (a, b) : (b, a);
+                votes.TryGetValue(pair, out var vote);
+                vote.Total++;
+                var x = PaletteColors.ToLch(lab[left]);
+                var y = PaletteColors.ToLch(lab[right]);
+                if (MatchingSeamTones(x, y))
+                    vote.Matches++;
+                votes[pair] = vote;
+            }
+
+            int islandCount = islands.Length;
+            var groups = new int[islandCount];
+            Array.Fill(groups, -1);
+            foreach (var (pair, vote) in votes)
+                if (vote.Matches >= 4 && vote.Matches * 4 >= vote.Total * 3 &&
+                    islands[pair.A].Chromatic > islands[pair.A].Area / 2 &&
+                    islands[pair.B].Chromatic > islands[pair.B].Area / 2)
+                    Join(groups, pair.A, pair.B);
+
+            // Prefer a well-represented lit face over a larger area in shadow.
+            var totals = new int[islandCount];
+            var anchors = new int[islandCount];
+            Array.Fill(anchors, -1);
+            for (int island = 0; island < islandCount; island++)
+            {
+                if (groups[island] == -1) continue;
+                int group = RootOf(groups, island);
+                totals[group] += islands[island].Area;
+                if (group == island) continue;
+                for (int label = 0; label < tones.Length; label++)
+                    counts[group, label] += counts[island, label];
+            }
+            for (int group = 0; group < groups.Length; group++)
+            {
+                if (groups[group] >= -1) continue;
+                for (int label = 0; label < tones.Length; label++)
+                {
+                    if (tones[label].y < MinimumShadeChroma || counts[group, label] < totals[group] * 0.15f) continue;
+                    if (anchors[group] < 0 || tones[label].x > tones[anchors[group]].x) anchors[group] = label;
+                }
+            }
+            // Small, neutral end pieces can be misclassified as the shaded face of a strap.
+            var trim = new bool[islandCount];
+            foreach (var (pair, vote) in votes)
+            {
+                if (vote.Total < 4) continue;
+                CheckTrim(pair.A, pair.B);
+                CheckTrim(pair.B, pair.A);
+            }
+            for (int i = 0; i < islandMap.Length; i++)
+            {
+                int island = islandMap[i];
+                if (island < 0 || parents[i] == Outside) continue;
+                if (trim[island]) result.SetSharedShade(i, PreserveTrim, 1f);
+                if (groups[island] == -1) continue;
+                int anchor = anchors[RootOf(groups, island)];
+                if (anchor < 0) continue;
+                var pixel = PaletteColors.ToLch(lab[i]);
+                float hueGap = Mathf.Abs(Mathf.DeltaAngle(pixel.z, tones[anchor].z));
+                float weight = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.023f, 0.043f, pixel.y)) *
+                               Mathf.SmoothStep(1f, 0f, Mathf.InverseLerp(SeamHueRange, 45f, hueGap));
+                result.SetSharedShade(i, anchor, weight);
+            }
+
+            void CheckTrim(int end, int face)
+            {
+                int group = RootOf(groups, face);
+                if (anchors[group] >= 0 && islands[end].Chromatic * 5 < islands[end].Area &&
+                    islands[end].Area * 5 < totals[group])
+                    trim[end] = true;
+            }
+        }
+
+        private static void FindNeutralShadeAnchors(Analysis result, Vector3[] lab, int width, int height, int[] parents,
+            int[] islandMap, Region[] regions, Vector3[] tones, IReadOnlyList<(int Left, int Right)> seamTexels)
+        {
+            if (seamTexels == null || seamTexels.Count == 0) return;
+            var anchors = new byte[tones.Length];
+            Array.Fill(anchors, Unknown);
+            for (int i = 0; i < tones.Length; i++)
+            {
+                if (!PaletteColors.IsNeutral(tones[i])) continue;
+                float bestShare = 1.5f * result.Shares[i];
+                for (int j = 0; j < tones.Length; j++)
+                {
+                    float lightnessGap = tones[j].x - tones[i].x;
+                    if (!PaletteColors.IsNeutral(tones[j]) || lightnessGap < 0.02f ||
+                        lightnessGap > NeutralShadeLightnessRange || result.Shares[j] <= bestShare ||
+                        Mathf.Abs(tones[i].y - tones[j].y) > NeutralShadeChromaRange) continue;
+                    bestShare = result.Shares[j];
+                    anchors[i] = (byte)j;
+                }
+            }
+
+            bool hasMatchingSeam = false;
+            foreach (var (left, right) in seamTexels)
+            {
+                byte leftLabel = result.Labels[left];
+                byte rightLabel = result.Labels[right];
+                if (leftLabel == Unknown || rightLabel == Unknown || leftLabel == rightLabel ||
+                    result.Strength[left] < 192 || result.Strength[right] < 192 ||
+                    (lab[left] - lab[right]).sqrMagnitude > 0.012f * 0.012f) continue;
+                if (anchors[leftLabel] != Unknown)
+                    Consider(left, anchors[leftLabel] == rightLabel);
+                if (anchors[rightLabel] != Unknown)
+                    Consider(right, anchors[rightLabel] == leftLabel);
+            }
+            if (!hasMatchingSeam) return;
+
+            for (int i = 0; i < regions.Length; i++)
+            {
+                ref Region region = ref regions[i];
+                // Match the entire shadow region when several points across a real mesh seam
+                // agree on the original texture color and on the neighboring base assignment.
+                if (region.ShadeSeamSamples < 3 || region.ShadeSeamSamples * 2 < region.SeamSamples) continue;
+                region.SeamAnchor = (byte)(anchors[result.Labels[i]] + 1);
+            }
+
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int index = y * width + x;
+                if (result.Labels[index] == Unknown) continue;
+                if (x + 1 < width && SameIsland(index, index + 1, parents, islandMap))
+                    FindContinuation(index, index + 1);
+                if (y + 1 < height && SameIsland(index, index + width, parents, islandMap))
+                    FindContinuation(index, index + width);
+            }
+
+            for (int i = 0; i < result.Labels.Length; i++)
+            {
+                if (result.Labels[i] == Unknown) continue;
+                ref Region region = ref regions[RootOf(parents, i)];
+                byte anchor = region.SeamAnchor;
+                if (anchor == 0 && region.AdjacentSamples >= 3 && region.AdjacentAnchor != Unknown)
+                    anchor = region.AdjacentAnchor;
+                if (anchor == 0) continue;
+                result.ShadeAnchors ??= new byte[result.Labels.Length];
+                result.ShadeAnchors[i] = anchor;
+            }
+
+            void Consider(int shade, bool matchesAnchor)
+            {
+                ref Region region = ref regions[RootOf(parents, shade)];
+                region.SeamSamples++;
+                if (!matchesAnchor) return;
+                region.ShadeSeamSamples++;
+                hasMatchingSeam = true;
+            }
+
+            void FindContinuation(int left, int right)
+            {
+                int leftLabel = result.Labels[left];
+                int rightLabel = result.Labels[right];
+                if (rightLabel == Unknown ||
+                    (lab[left] - lab[right]).sqrMagnitude > 0.012f * 0.012f) return;
+                int leftRoot = RootOf(parents, left);
+                int rightRoot = RootOf(parents, right);
+                if (leftRoot == rightRoot) return;
+                ref Region leftRegion = ref regions[leftRoot];
+                ref Region rightRegion = ref regions[rightRoot];
+                // Follow one smooth transition within this UV island. Only regions supported
+                // directly by the seam can supply a tint to prevent it spreading through chains.
+                PreferSeamAnchor(ref leftRegion, leftLabel, rightRegion, rightLabel);
+                PreferSeamAnchor(ref rightRegion, rightLabel, leftRegion, leftLabel);
+            }
+
+            void PreferSeamAnchor(ref Region shade, int shadeLabel, Region neighbor, int neighborLabel)
+            {
+                int anchor = neighbor.SeamAnchor - 1;
+                if (anchor < 0 || shadeLabel == anchor || shade.SeamAnchor != 0 ||
+                    tones[shadeLabel].y > 0.035f ||
+                    Mathf.Abs(tones[shadeLabel].x - tones[neighborLabel].x) > 0.08f ||
+                    shade.Area > neighbor.Area * 2f) return;
+                shade.AdjacentSamples++;
+                shade.AdjacentAnchor = shade.AdjacentAnchor == 0 || shade.AdjacentAnchor == neighbor.SeamAnchor
+                    ? neighbor.SeamAnchor
+                    : Unknown;
+            }
+        }
+
+        private static bool FindStrengthTransitions(Analysis result, Vector3[] lab, int width, int height,
+            byte[] edges, int[] parents, int[] islandMap, Region[] regions)
+        {
+            var transitions = new List<(int Left, int Right)>();
+            bool hasGradients = false;
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int index = y * width + x;
+                if (Candidate(index) == Unknown) continue;
+                if (x > 0 && x + 2 < width)
+                    Seed(index, 1, width, y, height, RightEdge);
+                if (y > 0 && y + 2 < height)
+                    Seed(index, width, 1, x, width, UpperEdge);
+            }
+
+            // Only smooth unresolved transitions. A confirmed gradient needs the full
+            // tint on both sides, including the texels at the neutral threshold.
+            var pending = new Queue<(int Index, float Midpoint)>();
+            foreach (var (left, right) in transitions)
+            {
+                if (regions[RootOf(parents, left)].GradientSamples >= MinimumGradientSamples ||
+                    regions[RootOf(parents, right)].GradientSamples >= MinimumGradientSamples ||
+                    result.Labels[left] == Unknown || result.Labels[right] == Unknown) continue;
+                float midpoint = (result.Strength[left] + result.Strength[right]) * 0.5f;
+                Enqueue(left, midpoint);
+                Enqueue(right, midpoint);
+            }
+
+            // Fade a change in correction strength into both sides of the boundary. Stay within
+            // each original region, so its assigned color and any actual texture edges are kept.
+            int radius = Mathf.Max(2, Mathf.RoundToInt(Mathf.Max(width, height) / 64f));
+            for (int distance = 0; distance < radius && pending.Count > 0; distance++)
+            {
+                float weight = 1f - Mathf.SmoothStep(0f, 1f, (float)distance / radius);
+                int count = pending.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var (index, midpoint) = pending.Dequeue();
+                    result.Strength[index] = (byte)Mathf.RoundToInt(Mathf.Lerp(result.Strength[index], midpoint, weight));
+                    if (distance + 1 >= radius) continue;
+                    int root = RootOf(parents, index);
+                    int x = index % width;
+                    if (x > 0) Extend(index - 1, root, midpoint);
+                    if (x + 1 < width) Extend(index + 1, root, midpoint);
+                    if (index >= width) Extend(index - width, root, midpoint);
+                    if (index + width < parents.Length) Extend(index + width, root, midpoint);
+                }
+            }
+
+            return hasGradients;
+
+            byte Candidate(int index) => result.Labels[index] != Unknown ? result.Labels[index] :
+                (result.Ties?[index].Others ?? 0) != 0 ? result.Ties[index].Closest : Unknown;
+
+            void Seed(int index, int step, int tangent, int line, int lineCount, byte direction)
+            {
+                int next = index + step;
+                if (((edges[index] ^ edges[next]) & Neutral) == 0 || result.Strength[index] == result.Strength[next] ||
+                    Candidate(index) != Candidate(next) ||
+                    !SameIsland(index, next, parents, islandMap) ||
+                    !SameIsland(index, index - step, parents, islandMap) ||
+                    !SameIsland(index, next + step, parents, islandMap) ||
+                    HasEdgeSupport(index, step, tangent, line, lineCount, direction, edges, parents, islandMap) ||
+                    !Gentle(index - step, index) || !Gentle(index, next) || !Gentle(next, next + step)) return;
+
+                transitions.Add((index, next));
+                // A continuous ramp can be split by the neutral threshold. Resolve a
+                // close tie only with direct evidence from an unambiguous neighbour.
+                int strong = result.Strength[index] > result.Strength[next] ? index : next;
+                int weak = strong == index ? next : index;
+                if (result.Strength[strong] != byte.MaxValue || result.Ties == null ||
+                    result.Ties[strong].Others != 0 || result.Ties[weak].Others == 0) return;
+                if (++regions[RootOf(parents, weak)].GradientSamples >= MinimumGradientSamples)
+                    hasGradients = true;
+            }
+
+            bool Gentle(int left, int right) => EdgeDifference(lab[left], lab[right]).sqrMagnitude <= GentleStep * GentleStep;
+
+            void Extend(int index, int root, float midpoint)
+            {
+                if ((edges[index] & TransitionVisited) == 0 && parents[index] != Outside && RootOf(parents, index) == root)
+                    Enqueue(index, midpoint);
+            }
+
+            void Enqueue(int index, float midpoint)
+            {
+                if ((edges[index] & TransitionVisited) != 0) return;
+                edges[index] |= TransitionVisited;
+                pending.Enqueue((index, midpoint));
+            }
+        }
+
+        // Keep classification confidence for palette scoring, shade detection and
+        // edge fitting. Only the final mask uses the gradient's full correction.
+        private static void ApplyGradientTints(Analysis result, Vector3[] lab, int[] parents, Region[] regions,
+            IReadOnlyList<(int Left, int Right)> seams)
+        {
+            var joins = new Dictionary<int, (byte Anchor, int Matches, int Total)>();
+            if (seams != null)
+                foreach (var (left, right) in seams)
+                {
+                    if (parents[left] == Outside || parents[right] == Outside) continue;
+                    CheckSeam(left, right);
+                    CheckSeam(right, left);
+                }
+
+            for (int i = 0; i < lab.Length; i++)
+            {
+                if (parents[i] == Outside || result.Ties[i].Others == 0 ||
+                    (result.ShadeAnchors?[i] ?? 0) != 0 || (result.EdgePairs?[i] ?? 0) != 0 ||
+                    (result.Patterns?.ModelAt(i) ?? 0) != 0) continue;
+                int root = RootOf(parents, i);
+                if (regions[root].GradientSamples >= MinimumGradientSamples)
+                {
+                    result.Labels[i] = result.Ties[i].Closest;
+                    result.Strength[i] = byte.MaxValue;
+                }
+                else if (joins.TryGetValue(root, out var join) && join.Anchor != Unknown &&
+                    join.Matches >= MinimumGradientSamples && join.Matches * 4 >= join.Total * 3)
+                {
+                    // Weighted shared shades always carry a nonzero weight. A shared
+                    // anchor without a weight identifies a continuous gradient seam.
+                    result.ShadeAnchors ??= new byte[lab.Length];
+                    result.ShadeAnchors[i] = (byte)(SharedShade | (join.Anchor + 1));
+                }
+            }
+
+            // Follow one real mesh seam, never a chain of neighbouring UV islands.
+            // The adjoining piece must already consider the gradient a plausible tint.
+            void CheckSeam(int piece, int neighbor)
+            {
+                var tie = result.Ties[piece];
+                if (tie.Others == 0) return;
+                int root = RootOf(parents, piece);
+                if (regions[root].GradientSamples >= MinimumGradientSamples) return;
+                joins.TryGetValue(root, out var join);
+                join.Total++;
+                byte label = result.Ties[neighbor].Closest;
+                if (regions[RootOf(parents, neighbor)].GradientSamples >= MinimumGradientSamples &&
+                    (label == tie.Closest || (tie.Others & OtherColorBit(tie.Closest, label)) != 0) &&
+                    (lab[piece] - lab[neighbor]).sqrMagnitude <= 0.012f * 0.012f)
+                {
+                    join.Anchor = join.Matches == 0 || join.Anchor == label ? label : Unknown;
+                    join.Matches++;
+                }
+                joins[root] = join;
+            }
         }
 
         private static PaletteColors.SourceColor[] FindSourceColors(Region[] regions, float totalArea)
@@ -249,49 +1043,69 @@ namespace TTTPaletteRecolor
             return representatives;
         }
 
-        private static void Assign(ref Region region, Vector3[] keys, bool[,] related)
+        private static void Assign(ref Region region, Vector3[] keys, Vector3[] tones, bool[,] related)
         {
-            int closest = 0;
-            int runnerUp = -1;
-            float best = float.PositiveInfinity;
-            float second = float.PositiveInfinity;
+            var matches = ColorMatches.Empty;
+            var shades = ColorMatches.Empty;
+            var tone = PaletteColors.ToLch(PaletteColors.ToLab(RegionColor(region)));
             for (int i = 0; i < keys.Length; i++)
             {
                 float distance = (region.Key - keys[i]).sqrMagnitude;
-                if (distance < best)
-                {
-                    second = best;
-                    runnerUp = closest;
-                    best = distance;
-                    closest = i;
-                }
-                else if (distance < second)
-                {
-                    second = distance;
-                    runnerUp = i;
-                }
+                matches.Consider(i, distance);
+                if (tone.y >= MinimumShadeChroma && distance <= CloseMatch * CloseMatch &&
+                    HueDistance(tone, tones[i]) <= ShadeHueRange && PaletteColors.AreRelatedChromaticTones(tone, tones[i]))
+                    shades.Consider(i, distance);
+            }
+
+            // Use a clearly matching hue for shading even when the nearest swatch is a muted
+            // color of similar brightness. Competing shades still use the normal assignment.
+            region.ShadeLabel = Unknown;
+            if (shades.Closest >= 0 && shades.RunnerUp < 0)
+            {
+                float hueAdvantage = HueDistance(tone, tones[matches.Closest]) - HueDistance(tone, tones[shades.Closest]);
+                bool weakMatch = matches.Best > ExactMatch * ExactMatch;
+                bool canReplace = weakMatch && (PaletteColors.IsNeutral(tones[matches.Closest]) ||
+                    hueAdvantage >= ShadeHueAdvantage);
+                if (shades.Closest == matches.Closest || canReplace)
+                    region.ShadeLabel = (byte)shades.Closest;
             }
 
             // Give a coherent region one correction. Reduce it when the palette does not describe the region.
-            float distanceToClosest = Mathf.Sqrt(best);
+            float distanceToClosest = Mathf.Sqrt(matches.Best);
             float proximity = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(CloseMatch, 0.16f, distanceToClosest));
             float certainty = 1f;
             region.AlternateLabel = Unknown;
-            if (!float.IsInfinity(second))
+            if (matches.RunnerUp >= 0)
             {
-                float secondDistance = Mathf.Sqrt(second);
+                float secondDistance = Mathf.Sqrt(matches.Second);
                 float gap = secondDistance - distanceToClosest;
-                if (secondDistance <= CloseMatch && gap < DistinctMatch && related[closest, runnerUp])
+                if (secondDistance <= CloseMatch && gap < DistinctMatch)
                 {
-                    region.Label = (byte)closest;
-                    region.AlternateLabel = (byte)runnerUp;
-                    return;
+                    if (related[matches.Closest, matches.RunnerUp])
+                    {
+                        region.Label = (byte)matches.Closest;
+                        region.AlternateLabel = (byte)matches.RunnerUp;
+                        return;
+                    }
+
+                    // A third plausible swatch may be locked or have a different target.
+                    float limit = distanceToClosest + DistinctMatch;
+                    byte others = 0;
+                    for (int i = 0; i < keys.Length; i++)
+                        if (i != matches.Closest && (region.Key - keys[i]).sqrMagnitude < limit * limit)
+                            others |= OtherColorBit(matches.Closest, i);
+                    region.Tie = ((byte)matches.Closest, others);
                 }
                 certainty = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.002f, DistinctMatch, gap));
             }
             region.Strength = (byte)Mathf.RoundToInt(255f * proximity * certainty);
-            region.Label = region.Strength == 0 ? Unknown : (byte)closest;
+            region.Label = region.Strength == 0 ? Unknown : (byte)matches.Closest;
         }
+
+        // The best label is already stored separately, leaving seven possible alternatives.
+        internal static byte OtherColorBit(int closest, int other) => (byte)(1 << (other < closest ? other : other - 1));
+
+        private static float HueDistance(Vector3 left, Vector3 right) => Mathf.Abs(Mathf.DeltaAngle(left.z, right.z));
 
         private static Color RegionColor(Region region) => new(region.Rgb.x, region.Rgb.y, region.Rgb.z);
 

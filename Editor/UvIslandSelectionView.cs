@@ -23,7 +23,7 @@ namespace TTTPaletteRecolor.Editor
         private string error;
 
         internal void Draw(MultiLayerImageCanvas canvas, Texture2D preview, UvIslandId[] selection, byte[] coverage,
-            bool pending, Action<UvIslandId> toggle, Action clear)
+            bool pending, Action<UvIslandId> toggle, Action clear, bool findingParts, Action findOrCancel)
         {
             var status = selection.Length == 0 ? "全使用 UV" : $"{selection.Length} 件選択中";
             using (new EditorGUILayout.HorizontalScope())
@@ -58,6 +58,12 @@ namespace TTTPaletteRecolor.Editor
                     EditorGUILayout.HelpBox($"選択先が見つからない UV が {selection.Length - resolved} 件あります。", MessageType.Warning);
             }
             EditorGUILayout.LabelField("クリックで選択・解除", EditorStyles.miniLabel);
+            using (new EditorGUI.DisabledScope(!findingParts && (pending || selection.Length == 0)))
+            {
+                var label = findingParts ? "部位の解析を中止" : "DINOv3 で類似部位を追加";
+                if (GUILayout.Button(new GUIContent(label, "選択した島を基に、似た色と形の部位や継ぎ目でつながる裏面を追加します。")))
+                    findOrCancel();
+            }
 
             var region = GetPreviewRect(preview.width, preview.height);
             var current = Event.current;

@@ -29,6 +29,12 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
             float4 _Regions_TexelSize;
             float4 _SourceLabs[MAX_COLORS];
             float4 _TargetLabs[MAX_COLORS];
+            float4 _EdgeSources[MAX_COLORS];
+            float4 _EdgeDeltas[MAX_COLORS];
+            float4 _PatternLight[64];
+            float4 _PatternDark[64];
+            float4 _PatternBase;
+            float4 _PatternPair; // xyz: pair colour, w: first model reserved for insets
             int _ColorCount;
             float _Lightness;
             float _PadUvEdges;
@@ -106,12 +112,13 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
             float3 Transfer(float3 lab, float3 source, float3 target)
             {
                 float targetLightness = lerp(source.x, target.x, _Lightness);
-                float headroom = 1;
-                if (lab.x < source.x)
-                    headroom = lab.x / max(source.x, 0.0001);
-                else if (lab.x > source.x)
-                    headroom = (1 - lab.x) / max(1 - source.x, 0.0001);
-                float lightness = saturate(lab.x + (targetLightness - source.x) * saturate(headroom));
+                float shift = targetLightness - source.x;
+                // Limit a shift only at the end of the range it moves toward. Tapering on
+                // the opposite side can amplify an almost flat highlight into a hard band.
+                float headroom = shift < 0
+                    ? lab.x / max(source.x, 0.0001)
+                    : (1 - lab.x) / max(1 - source.x, 0.0001);
+                float lightness = saturate(lab.x + shift * saturate(headroom));
                 float2 sourceTone = source.yz / ChromaScale(source.x);
                 float2 targetTone = target.yz / ChromaScale(target.x);
                 float2 residual = lab.yz / ChromaScale(lab.x) - sourceTone;
@@ -151,7 +158,7 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 if (weight == 0) return;
                 float2 halfTexel = _Regions_TexelSize.xy * 0.5;
                 uv = clamp(uv, halfTexel, 1 - halfTexel);
-                float3 region = tex2Dlod(_Regions, float4(uv, 0, 0)).rgb;
+                float4 region = tex2Dlod(_Regions, float4(uv, 0, 0));
                 // A tap outside the UV footprint has no color assignment to blend.
                 if (region.b < 0.5) return;
                 blend.coverage += weight;
@@ -161,6 +168,7 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 float similarity = exp2(-160.0 * dot(difference, difference));
                 float colorWeight = weight * similarity;
                 blend.support += colorWeight;
+                int shade = (int)round(region.a * 255.0) & 143;
 
                 // Recover stronger shading of the same color without pulling in gray or white trim.
                 float colorRange = min(ChannelRange(original), ChannelRange(sampleColor));
@@ -172,17 +180,60 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                     float shadeSimilarity = exp2(-160.0 * dot(shadeDifference, shadeDifference));
                     shadeWeight = weight * max(similarity, shadeSimilarity * smoothstep(0.025, 0.075, colorRange));
                 }
+                // A dark stitch in light fabric can be narrower than the analysis texture.
+                // Keep it dark when both colors are neutral and all taps agree on the fabric.
+                if ((shade & 128) != 0)
+                {
+                    float range = max(ChannelRange(original), ChannelRange(sampleColor));
+                    float neutral = 1 - smoothstep(0.075, 0.14, range);
+                    float contrast = max(abs(difference.r), max(abs(difference.g), abs(difference.b)));
+                    shadeWeight = max(shadeWeight, weight * neutral * (1 - smoothstep(0.20, 0.34, contrast)));
+                }
                 blend.shadeSupport += shadeWeight;
 
-                int index = (int)round(region.x * 255.0);
-                if (index >= _ColorCount || region.y == 0)
-                    return;
-                blend.labels |= 1u << index;
-                if (_SourceLabs[index].w == 0)
-                    return;
-
-                float3 corrected = Transfer(lab, _SourceLabs[index].xyz, _TargetLabs[index].xyz);
-                float3 correction = (corrected - lab) * region.y;
+                int index = (int)round(region.x * 255.0) & 15;
+                float strength = region.y;
+                // Only suppress uncertainty when every close candidate changes to the same color.
+                int weightOrAlternatives = (int)round(region.b * 255.0) & 127;
+                if (shade == 0 && weightOrAlternatives != 0 && index < _ColorCount)
+                {
+                    int sameTarget = (int)_TargetLabs[min(index, _ColorCount - 1)].w;
+                    if ((sameTarget & weightOrAlternatives) == weightOrAlternatives) strength = 1;
+                }
+                int anchor = (shade & 127) - 1;
+                bool assigned = index < _ColorCount && strength > 0;
+                float mode = assigned ? _SourceLabs[min(index, _ColorCount - 1)].w : 0;
+                if (shade == 128 && mode >= 0 && mode <= 1) return; // Neutral end piece.
+                float inherited = 0;
+                // A neutral seam can fill an untinted shadow even from an explicit base.
+                // Between two automatic tints, only matching fabric contributes a weight.
+                if (anchor >= 0 && anchor < _ColorCount && mode >= 0 && mode <= 1)
+                {
+                    float anchorMode = _SourceLabs[anchor].w;
+                    bool sharedShade = (shade & 128) != 0;
+                    // A continuous gradient follows the fabric even when its tint is manual.
+                    // An explicit choice on this side of the seam still wins.
+                    if (sharedShade && weightOrAlternatives == 0)
+                        inherited = 1;
+                    else if (!sharedShade && assigned && mode == 0 && anchorMode > 0)
+                        inherited = 1;
+                    else if ((sharedShade && anchorMode >= 0 && anchorMode <= 1) || (mode == 1 && anchorMode == 1))
+                        inherited = weightOrAlternatives / 127.0;
+                }
+                float3 correction = 0;
+                if (assigned && inherited < 1)
+                {
+                    blend.labels |= 1u << index;
+                    if (mode > 0)
+                        correction = (Transfer(lab, _SourceLabs[index].xyz, _TargetLabs[index].xyz) - lab)
+                            * (strength * (1 - inherited));
+                }
+                if (inherited > 0)
+                {
+                    blend.labels |= 1u << anchor;
+                    if (_SourceLabs[anchor].w > 0)
+                        correction += (Transfer(lab, _SourceLabs[anchor].xyz, _TargetLabs[anchor].xyz) - lab) * inherited;
+                }
                 blend.delta += correction * colorWeight;
                 blend.shadeDelta += correction * shadeWeight;
             }
@@ -190,6 +241,69 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
             float4 RecolorTexel(float2 uv, float4 original)
             {
                 float3 lab = ToLab(original.rgb);
+                float4 region = tex2Dlod(_Regions, float4(uv, 0, 0));
+                int packedLabel = (int)round(region.x * 255.0);
+                int packedAnchor = (int)round(region.a * 255.0);
+                int model = (packedLabel >> 4) | (packedAnchor & 112);
+                if (model > 0 && (packedAnchor & 143) != 128 && region.b >= 0.5)
+                {
+                    int label = packedLabel & 15;
+                    float mode = label < _ColorCount ? _SourceLabs[min(label, _ColorCount - 1)].w : 0;
+                    if (model > 64)
+                    {
+                        int left = (model >> 3) & 7;
+                        int right = model & 7;
+                        // A mixed sample can be weakly assigned to an unrelated manual
+                        // swatch. Protect an actual third colour at the mask sample.
+                        bool explicitTrim = label != left && label != right && (mode < 0 || mode > 1);
+                        if (explicitTrim)
+                        {
+                            float2 centerUv = (floor(uv * _Regions_TexelSize.zw) + 0.5) * _Regions_TexelSize.xy;
+                            float3 d = tex2Dlod(_MainTex, float4(centerUv, 0, 0)).rgb - _EdgeSources[min(label, _ColorCount - 1)].rgb;
+                            explicitTrim = dot(d, d) <= 0.12 * 0.12;
+                        }
+                        // Recover the mix from the full-size gamma-encoded texel,
+                        // retaining the original alpha and colour residual.
+                        if (right < _ColorCount && !explicitTrim)
+                        {
+                            float3 axis = _EdgeSources[right].rgb - _EdgeSources[left].rgb;
+                            float3 offset = original.rgb - _EdgeSources[left].rgb;
+                            float t = saturate(dot(offset, axis) / max(dot(axis, axis), 1e-7));
+                            float3 residual = offset - t * axis;
+                            if (dot(residual, residual) <= 0.05 * 0.05)
+                                return float4(saturate(original.rgb + lerp(_EdgeDeltas[left].rgb, _EdgeDeltas[right].rgb, t)), original.a);
+                        }
+                    }
+                    else if (_PatternBase.w > 0 && mode >= 0 && mode <= 1)
+                    {
+                        int panel = model - 1;
+                        // Evaluate the fitted inks on the original texel. Upscaling a binary
+                        // analysis mask would turn a fine printed edge into a staircase.
+                        float4 a = _PatternLight[panel];
+                        float4 b = _PatternDark[panel];
+                        float2 slope = float2(a.w, b.w);
+                        float2 axis = b.yz - a.yz - slope * (b.x - a.x);
+                        float2 projected = lab.yz - a.yz - slope * (lab.x - a.x);
+                        float position = saturate(dot(projected, axis) / max(dot(axis, axis), 1e-7));
+                        float2 error = projected - position * axis;
+                        float error2 = dot(error, error);
+                        // An inset outline may be darker than both inks but keep its
+                        // original chroma. Accept that edge without extrapolating the shadow.
+                        if (panel >= _PatternPair.w && lab.x < b.x)
+                        {
+                            float2 outline = lab.yz - lerp(a.yz, b.yz, position);
+                            error2 = min(error2, dot(outline, outline));
+                        }
+                        // An unrelated embroidered detail may occupy the same UV island.
+                        if (error2 < 0.012 * 0.012)
+                        {
+                            float mixInk = smoothstep(0.22, 0.78, position);
+                            float3 source = lerp(a.xyz, b.xyz, mixInk);
+                            float3 target = lerp(_PatternBase.xyz, _PatternPair.xyz, mixInk);
+                            return float4(ToSrgb(Transfer(lab, source, target)), original.a);
+                        }
+                    }
+                }
                 float2 grid = uv * _Regions_TexelSize.zw - 0.5;
                 float2 fraction = frac(grid);
                 float2 stepUv = _Regions_TexelSize.xy;

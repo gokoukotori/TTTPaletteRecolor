@@ -9,6 +9,10 @@ namespace TTTPaletteRecolor
         private const float NeutralChroma = 0.024f;
         private const float RelatedToneDistance = 0.03f;
         private const float MinimumVisiblePaletteChange = 0.02f;
+        private const float ShadeToneDistance = 0.018f;
+        private const float ShadeLightnessRange = 0.14f;
+        private const float MinimumShadeBoundaryShare = 0.10f;
+        private const float MinimumShadeAccentContrast = 0.06f;
 
         public struct SourceColor
         {
@@ -50,7 +54,7 @@ namespace TTTPaletteRecolor
             for (int i = 0; i < count; i++)
             {
                 int role = roles?[i] ?? 0;
-                int paletteIndex = role switch { 1 => 0, 2 => 1, 3 => 2, PaletteMapping.DetailRole => 3, _ => -1 };
+                int paletteIndex = role switch { PaletteMapping.BaseRole => 0, 2 => 1, 3 => 2, PaletteMapping.DetailRole => 3, _ => -1 };
                 if (paletteIndex >= 0 && paletteIndex < palette.Length)
                 {
                     fixedColors[i] = palette[paletteIndex];
@@ -105,11 +109,19 @@ namespace TTTPaletteRecolor
             var colors = new Color[count];
             var labs = new Vector3[count];
             float bestScore = float.NegativeInfinity;
-            int bestUsedColors = 0;
             Search(0, reservedColors, 0f);
+            if (palette.Length > 0)
+            {
+                var mappings = new PaletteMapping[count];
+                for (int i = 0; i < count; i++)
+                    mappings[i] = new PaletteMapping(sources[i].Color, bestColors[i], sources[i].Share, roles?[i] ?? 0);
+                var withBase = ApplyAutomaticBase(mappings, palette[0]);
+                if (withBase != mappings)
+                    for (int i = 0; i < count; i++)
+                        bestColors[i] = withBase[i].Target;
+            }
             RecolorRelatedTones(sources, sourceLabs, bestColors, fixedChoices);
-            if (palette.Length > 0 && (bestUsedColors & 1) == 0)
-                ApplyBaseWhenNearlyUnchanged(sources, sourceLabs, bestColors, fixedChoices, palette[0], paletteLabs[0]);
+            AlignAutomaticShades(sources, sourceLabs, boundaries, fixedChoices, bestColors);
             return new Candidate { Palette = palette, Colors = bestColors };
 
             // Assign each swatch to at most one automatic color group. The keep-original
@@ -120,7 +132,6 @@ namespace TTTPaletteRecolor
                 {
                     if (score <= bestScore) return;
                     bestScore = score;
-                    bestUsedColors = usedColors;
                     Array.Copy(colors, bestColors, count);
                     return;
                 }
@@ -163,47 +174,119 @@ namespace TTTPaletteRecolor
             }
         }
 
-        private static void ApplyBaseWhenNearlyUnchanged(SourceColor[] sources, Vector3[] sourceLabs, Color[] targets,
-            bool[] fixedChoices, Color baseColor, Vector3 baseLab)
+        internal static PaletteMapping[] AlignSavedShades(PaletteRegions.Analysis analysis, PaletteMapping[] mappings)
         {
-            int primary = -1;
-            float editableShare = 0f;
-            float totalChange = 0f;
-            for (int i = 0; i < sources.Length; i++)
-            {
-                if (fixedChoices[i]) continue;
-                float share = Mathf.Clamp01(sources[i].Share);
-                editableShare += share;
-                // Assignment stays stable across the slider. Measure the hue/chroma change with
-                // source lightness preserved, so a darker swatch of the same hue does not hide a no-op.
-                if (targets[i] != sources[i].Color)
-                    totalChange += share * ChangeWithSourceLightness(sourceLabs[i], ToLab(targets[i]));
-                if (primary < 0 || sources[i].Share > sources[primary].Share)
-                    primary = i;
-            }
+            var sources = analysis.Sources;
+            if (sources.Length != mappings.Length || sources.Length < 2) return mappings;
+            var labs = Array.ConvertAll(sources, source => ToLab(source.Color));
+            var fixedChoices = Array.ConvertAll(mappings, mapping => mapping.Role != 0);
+            var targets = Array.ConvertAll(mappings, mapping => mapping.Target);
+            if (!AlignAutomaticShades(sources, labs, analysis.Boundaries, fixedChoices, targets))
+                return mappings;
 
-            if (primary < 0 || totalChange >= editableShare * MinimumVisiblePaletteChange)
-                return;
-            if (ChangeWithSourceLightness(sourceLabs[primary], baseLab) < MinimumVisiblePaletteChange)
-                return;
-
-            targets[primary] = baseColor;
-            var primaryTone = ToLch(sourceLabs[primary]);
-            if (IsNeutral(primaryTone)) return;
-            var baseTone = ToLch(baseLab);
-            for (int i = 0; i < sources.Length; i++)
-            {
-                if (i == primary || fixedChoices[i]) continue;
-                var tone = ToLch(sourceLabs[i]);
-                if (!AreRelatedChromaticTones(tone, primaryTone) ||
-                    ChangeWithSourceLightness(sourceLabs[i], ToLab(targets[i])) >= MinimumVisiblePaletteChange)
-                    continue;
-                targets[i] = TransferRelatedTone(tone, primaryTone, baseTone);
-            }
+            var result = (PaletteMapping[])mappings.Clone();
+            for (int i = 0; i < mappings.Length; i++)
+                result[i] = new PaletteMapping(mappings[i].Source, targets[i], mappings[i].Share, mappings[i].Role);
+            return result;
         }
 
-        private static float ChangeWithSourceLightness(Vector3 source, Vector3 target) =>
-            Vector3.Distance(source, EffectiveLab(source, target, 0f));
+        private static bool AlignAutomaticShades(SourceColor[] sources, Vector3[] labs, float[,] boundaries,
+            bool[] fixedChoices, Color[] targets)
+        {
+            if (boundaries == null) return false;
+
+            var targetLabs = Array.ConvertAll(targets, ToLab);
+            var tones = Array.ConvertAll(labs, ToLch);
+            var edited = new bool[sources.Length];
+            var ordered = new int[sources.Length];
+            for (int i = 0; i < sources.Length; i++)
+            {
+                edited[i] = !fixedChoices[i] && targets[i] != sources[i].Color;
+                ordered[i] = i;
+            }
+            Array.Sort(ordered, (left, right) => sources[right].Share.CompareTo(sources[left].Share));
+
+            bool changed = false;
+            // Resolve the dominant colors first so each shade uses its neighbor's final tint.
+            foreach (int i in ordered)
+            {
+                if (!edited[i]) continue;
+
+                float totalBoundary = 0f;
+                for (int j = 0; j < sources.Length; j++)
+                    totalBoundary += boundaries[i, j];
+
+                int anchor = -1;
+                float best = 0f;
+                for (int j = 0; j < sources.Length; j++)
+                {
+                    if (!edited[j] || sources[j].Share <= 1.5f * sources[i].Share ||
+                        boundaries[i, j] < MinimumShadeBoundaryShare * totalBoundary ||
+                        Mathf.Abs(labs[i].x - labs[j].x) > ShadeLightnessRange ||
+                        IsNeutral(tones[i]) != IsNeutral(tones[j]) ||
+                        RoleDistance(tones[i], tones[j], false) > ShadeToneDistance) continue;
+                    float score = boundaries[i, j] * sources[j].Share;
+                    if (score <= best) continue;
+                    best = score;
+                    anchor = j;
+                }
+
+                if (anchor < 0) continue;
+                var shade = new Vector2(targetLabs[i].y, targetLabs[i].z);
+                var main = new Vector2(targetLabs[anchor].y, targetLabs[anchor].z);
+                if (Vector2.Dot(shade, main) >= 0f ||
+                    (shade - main).sqrMagnitude < MinimumShadeAccentContrast * MinimumShadeAccentContrast) continue;
+
+                // Keep the original difference between the shade and its representative color.
+                var aligned = targetLabs[anchor] + labs[i] - labs[anchor];
+                aligned.x = Mathf.Clamp01(aligned.x);
+                targets[i] = ToSrgb(aligned);
+                targetLabs[i] = ToLab(targets[i]);
+                changed = true;
+            }
+            return changed;
+        }
+
+        internal static PaletteMapping[] ApplyAutomaticBase(PaletteMapping[] mappings, Color baseColor)
+        {
+            int primary = -1;
+            for (int i = 0; i < mappings.Length; i++)
+            {
+                var mapping = mappings[i];
+                if (mapping.Role == PaletteMapping.BaseRole ||
+                    (mapping.Role == PaletteMapping.ManualRole && mapping.Target == baseColor)) return mappings;
+                if (mapping.Role == 0 && mapping.Share > 0f && (primary < 0 || mapping.Share > mappings[primary].Share))
+                    primary = i;
+            }
+            if (primary < 0 || mappings[primary].Target == baseColor) return mappings;
+
+            // The palette's base belongs to the main editable color. Keep the other swatch
+            // choices found by the boundary scoring, clearing any former automatic base.
+            var result = (PaletteMapping[])mappings.Clone();
+            var primaryTone = ToLch(ToLab(mappings[primary].Source));
+            var baseTone = ToLch(ToLab(baseColor));
+            for (int i = 0; i < result.Length; i++)
+            {
+                var mapping = mappings[i];
+                if (mapping.Role != 0 || mapping.Share <= 0f) continue;
+
+                Color target = mapping.Target == baseColor ? mapping.Source : mapping.Target;
+                if (i == primary)
+                    target = baseColor;
+                else if (!IsNeutral(primaryTone))
+                {
+                    // Preserve a coordinated tint through the original color's shading if
+                    // the previous target produced little visible hue/chroma change.
+                    var source = ToLab(mapping.Source);
+                    var tone = ToLch(source);
+                    if (AreRelatedChromaticTones(tone, primaryTone) &&
+                        Vector3.Distance(source, EffectiveLab(source, ToLab(target), 0f)) < MinimumVisiblePaletteChange)
+                        target = TransferRelatedTone(tone, primaryTone, baseTone);
+                }
+                result[i] = new PaletteMapping(mapping.Source, target, mapping.Share, mapping.Role);
+            }
+            return result;
+        }
 
         private static void RecolorRelatedTones(SourceColor[] sources, Vector3[] sourceLabs, Color[] targets, bool[] fixedChoices)
         {
@@ -244,12 +327,15 @@ namespace TTTPaletteRecolor
             return Tone(lightness, chroma, hue);
         }
 
-        private static Vector3 EffectiveLab(Vector3 source, Vector3 target, float lightness)
+        private static Vector3 EffectiveLab(Vector3 source, Vector3 target, float lightness) =>
+            ToLab(EffectiveColor(source, target, lightness));
+
+        internal static Color EffectiveColor(Vector3 source, Vector3 target, float lightness)
         {
             // Match the lightness and chroma scaling used at a representative source color in Transfer.
             float resultLightness = Mathf.Lerp(source.x, target.x, lightness);
             float chromaScale = ChromaScale(resultLightness) / ChromaScale(target.x);
-            return ToLab(ToSrgb(new Vector3(resultLightness, target.y * chromaScale, target.z * chromaScale)));
+            return ToSrgb(new Vector3(resultLightness, target.y * chromaScale, target.z * chromaScale));
         }
 
         internal static Color[] OriginalPalette(SourceColor[] sources)

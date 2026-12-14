@@ -38,16 +38,26 @@ namespace TTTPaletteRecolor
     {
         internal readonly UvIslandId Id;
         internal readonly (Vector2 a, Vector2 b, Vector2 c)[] Triangles;
+        internal int DrawGroup;
 
-        internal UvIsland(UvIslandId id, (Vector2 a, Vector2 b, Vector2 c)[] triangles)
+        internal UvIsland(UvIslandId id, (Vector2 a, Vector2 b, Vector2 c)[] triangles, int drawGroup)
         {
             Id = id;
             Triangles = triangles;
+            DrawGroup = drawGroup;
         }
     }
 
     internal static class UvCoverageMask
     {
+        private struct MeshEdge
+        {
+            internal Vector2 Start;
+            internal Vector2 End;
+            internal Vector2 Interior;
+            internal bool Reversed;
+        }
+
         internal static Transform FindScope(MultiLayerImageCanvas canvas)
         {
             var domain = canvas.GetComponentInParent<DomainDefinition>(true);
@@ -98,25 +108,49 @@ namespace TTTPaletteRecolor
         }
 
         internal static int[] CreateIslandMap(MultiLayerImageCanvas canvas, int width, int height,
-            IReadOnlyCollection<UvIslandId> selection)
+            IReadOnlyCollection<UvIslandId> selection, List<(int Left, int Right)> seamTexels = null,
+            List<int> drawGroups = null)
         {
-            var islands = FindIslands(canvas);
+            var map = CreateIslandMap(canvas, width, height, selection, seamTexels, out var islands);
+            if (drawGroups != null)
+                foreach (var island in islands) drawGroups.Add(island.DrawGroup);
+            return map;
+        }
+
+        internal static int[] CreateIslandMap(MultiLayerImageCanvas canvas, int width, int height,
+            IReadOnlyCollection<UvIslandId> selection, List<(int Left, int Right)> seamTexels, out List<UvIsland> islands)
+        {
+            var seams = seamTexels == null ? null : new List<(MeshEdge Left, MeshEdge Right)>();
+            islands = FindIslands(canvas, seams);
             if (selection?.Count > 0)
             {
                 var selected = new HashSet<UvIslandId>(selection);
                 islands.RemoveAll(island => !selected.Contains(island.Id));
             }
-            return CreateIslandMap(islands, canvas.TargetTexture.SelectTexture, width, height);
+            var target = canvas.TargetTexture.SelectTexture;
+            var map = CreateIslandMap(islands, target, width, height);
+            if (seams != null)
+                SampleSeams(seams, map, width, height, target.wrapModeU, target.wrapModeV, seamTexels);
+            return map;
         }
 
-        internal static List<UvIsland> FindIslands(MultiLayerImageCanvas canvas)
+        internal static List<UvIsland> FindIslands(MultiLayerImageCanvas canvas) => FindIslands(canvas, null);
+
+        private static List<UvIsland> FindIslands(MultiLayerImageCanvas canvas, List<(MeshEdge Left, MeshEdge Right)> seams)
         {
             var islands = new List<UvIsland>();
             var target = canvas ? canvas.TargetTexture?.SelectTexture : null;
             if (target)
-                VisitMeshes(canvas, target, null, null, islands);
-            var unique = new HashSet<UvIslandId>();
-            islands.RemoveAll(island => !unique.Add(island.Id));
+                VisitMeshes(canvas, target, null, null, islands, seams);
+            var unique = new Dictionary<UvIslandId, UvIsland>();
+            islands.RemoveAll(island =>
+            {
+                if (unique.TryAdd(island.Id, island)) return false;
+                // Identical UVs on different meshes cannot reliably identify a single fabric.
+                var first = unique[island.Id];
+                if (first.DrawGroup != island.DrawGroup) first.DrawGroup = -1;
+                return true;
+            });
             return islands;
         }
 
@@ -138,9 +172,8 @@ namespace TTTPaletteRecolor
         }
 
         private static void VisitMeshes(MultiLayerImageCanvas canvas, Texture2D target, Rasterizer rasterizer,
-            HashSet<UvIslandId> selected, List<UvIsland> islands)
+            HashSet<UvIslandId> selected, List<UvIsland> islands, List<(MeshEdge Left, MeshEdge Right)> seams = null)
         {
-            var scope = FindScope(canvas);
             HashSet<(int submesh, Vector4 transform)> selectedPlacements = null;
             if (selected != null)
             {
@@ -148,8 +181,29 @@ namespace TTTPaletteRecolor
                 foreach (var id in selected)
                     selectedPlacements.Add(id.Placement);
             }
-            var transformsByMaterial = new Dictionary<Material, List<Vector4>>();
             var rasterized = new HashSet<(Mesh mesh, int submesh, Vector4 transform)>();
+            var batches = new List<(int submesh, Vector4 transform)>();
+            Mesh current = null;
+            foreach (var (_, mesh, submesh, transform) in EnumerateDraws(canvas, target))
+            {
+                if (selectedPlacements != null && !selectedPlacements.Contains((submesh, transform))) continue;
+                if (!rasterized.Add((mesh, submesh, transform))) continue;
+                if (current && current != mesh)
+                {
+                    VisitMesh(current, batches, rasterizer, selected, islands, seams);
+                    batches.Clear();
+                }
+                current = mesh;
+                batches.Add((submesh, transform));
+            }
+            if (current) VisitMesh(current, batches, rasterizer, selected, islands, seams);
+        }
+
+        internal static IEnumerable<(Renderer renderer, Mesh mesh, int submesh, Vector4 transform)> EnumerateDraws(
+            MultiLayerImageCanvas canvas, Texture2D target)
+        {
+            var scope = FindScope(canvas);
+            var transformsByMaterial = new Dictionary<Material, List<Vector4>>();
             var materials = new List<Material>();
             var textureProperties = new List<int>();
             foreach (var renderer in scope.GetComponentsInChildren<Renderer>(true))
@@ -164,7 +218,6 @@ namespace TTTPaletteRecolor
                     continue;
 
                 renderer.GetSharedMaterials(materials);
-                var batches = new List<(int submesh, Vector4 transform)>();
                 for (int slot = 0; slot < materials.Count; slot++)
                 {
                     var material = materials[slot];
@@ -188,16 +241,8 @@ namespace TTTPaletteRecolor
                     // Extra materials are drawn over the final submesh.
                     int submesh = Mathf.Min(slot, mesh.subMeshCount - 1);
                     foreach (var transform in transforms)
-                    {
-                        var placement = (submesh, transform);
-                        if ((selectedPlacements == null || selectedPlacements.Contains(placement)) &&
-                            rasterized.Add((mesh, submesh, transform)))
-                            batches.Add((submesh, transform));
-                    }
+                        yield return (renderer, mesh, submesh, transform);
                 }
-
-                if (batches.Count > 0)
-                    VisitMesh(mesh, batches, rasterizer, selected, islands);
             }
         }
 
@@ -212,7 +257,7 @@ namespace TTTPaletteRecolor
         }
 
         private static void VisitMesh(Mesh mesh, List<(int submesh, Vector4 transform)> batches, Rasterizer rasterizer,
-            HashSet<UvIslandId> selected, List<UvIsland> islands)
+            HashSet<UvIslandId> selected, List<UvIsland> islands, List<(MeshEdge Left, MeshEdge Right)> seams)
         {
 #if UNITY_EDITOR
             using var meshData = UnityEditor.MeshUtility.AcquireReadOnlyMeshData(mesh);
@@ -224,6 +269,9 @@ namespace TTTPaletteRecolor
             var data = meshData[0];
             using var uvs = new NativeArray<Vector2>(data.vertexCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
             data.GetUVs(0, uvs);
+            using var vertices = seams == null ? default :
+                new NativeArray<Vector3>(data.vertexCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+            if (vertices.IsCreated) data.GetVertices(vertices);
             NumericsVector2[] islandUvs = null;
             if (selected != null || islands != null)
             {
@@ -246,6 +294,8 @@ namespace TTTPaletteRecolor
                 if (islandUvs != null)
                 {
                     VisitIslands(submesh, transform, indices, corners, uvs, islandUvs, rasterizer, selected, islands);
+                    if (seams != null)
+                        FindMeshSeams(indices, corners, vertices, uvs, transform, seams);
                     continue;
                 }
 
@@ -258,6 +308,111 @@ namespace TTTPaletteRecolor
                     if (corners == 4)
                         rasterizer.AddTriangle(a, c, TransformUv(uvs[indices[j + 3]], transform));
                 }
+            }
+        }
+
+        private static void FindMeshSeams(NativeArray<int> indices, int corners, NativeArray<Vector3> vertices,
+            NativeArray<Vector2> uvs, Vector4 transform, List<(MeshEdge Left, MeshEdge Right)> seams)
+        {
+            // Importers split vertices at UV seams. Position pairs identify both sides of the
+            // same edge within one submesh even when the UV vertices have different indices.
+            var edges = new Dictionary<(Vector3, Vector3), (MeshEdge First, MeshEdge Second, int Count)>();
+            for (int i = 0; i + corners <= indices.Length; i += corners)
+            {
+                RegisterTriangle(indices[i], indices[i + 1], indices[i + 2]);
+                if (corners == 4)
+                    RegisterTriangle(indices[i], indices[i + 2], indices[i + 3]);
+            }
+            foreach (var (first, second, count) in edges.Values)
+            {
+                if (count == 2 && first.Reversed != second.Reversed &&
+                    (!first.Start.Equals(second.Start) || !first.End.Equals(second.End)))
+                    seams.Add((first, second));
+            }
+
+            void RegisterTriangle(int a, int b, int c)
+            {
+                RegisterEdge(a, b, c);
+                RegisterEdge(b, c, a);
+                RegisterEdge(c, a, b);
+            }
+
+            void RegisterEdge(int start, int end, int interior)
+            {
+                Vector3 first = vertices[start];
+                Vector3 second = vertices[end];
+                if (first.Equals(second)) return;
+                bool reversed = ComparePosition(first, second) > 0;
+                var key = reversed ? (second, first) : (first, second);
+                var edge = new MeshEdge
+                {
+                    Start = TransformUv(uvs[reversed ? end : start], transform),
+                    End = TransformUv(uvs[reversed ? start : end], transform),
+                    Interior = TransformUv(uvs[interior], transform),
+                    Reversed = reversed
+                };
+                if (edges.TryGetValue(key, out var pair))
+                    edges[key] = (pair.First, edge, pair.Count + 1);
+                else
+                    edges.Add(key, (edge, default, 1));
+            }
+        }
+
+        private static int ComparePosition(Vector3 left, Vector3 right)
+        {
+            int x = left.x.CompareTo(right.x);
+            if (x != 0) return x;
+            int y = left.y.CompareTo(right.y);
+            return y != 0 ? y : left.z.CompareTo(right.z);
+        }
+
+        internal static int TexelIndex(float uv, TextureWrapMode wrap, int length)
+        {
+            uv = wrap switch
+            {
+                TextureWrapMode.Repeat => Mathf.Repeat(uv, 1f),
+                TextureWrapMode.Mirror => Mathf.PingPong(uv, 1f),
+                TextureWrapMode.MirrorOnce => Mathf.Abs(uv),
+                _ => uv
+            };
+            return Mathf.Clamp(Mathf.FloorToInt(uv * length), 0, length - 1);
+        }
+
+        private static void SampleSeams(List<(MeshEdge Left, MeshEdge Right)> seams, int[] map, int width, int height,
+            TextureWrapMode wrapU, TextureWrapMode wrapV, List<(int Left, int Right)> texels)
+        {
+            Vector2 size = new(width, height);
+            foreach (var (left, right) in seams)
+            {
+                var leftStart = left.Start * size;
+                var rightStart = right.Start * size;
+                var leftSide = (left.End - left.Start) * size;
+                var rightSide = (right.End - right.Start) * size;
+                if (leftSide.sqrMagnitude < 1f || rightSide.sqrMagnitude < 1f) continue;
+                var leftInward = Inward(leftStart, leftSide, left.Interior * size);
+                var rightInward = Inward(rightStart, rightSide, right.Interior * size);
+                int samples = Mathf.CeilToInt(Mathf.Min(width + height, Mathf.Max(leftSide.magnitude, rightSide.magnitude)));
+                for (int i = 0; i < samples; i++)
+                {
+                    float amount = (i + 0.5f) / samples;
+                    int a = Texel(leftStart + leftSide * amount + 1.5f * leftInward);
+                    int b = Texel(rightStart + rightSide * amount + 1.5f * rightInward);
+                    if (map[a] < 0 || map[b] < 0 || map[a] == map[b]) continue;
+                    texels.Add((a, b));
+                }
+            }
+
+            int Texel(Vector2 point)
+            {
+                int x = TexelIndex(point.x / width, wrapU, width);
+                int y = TexelIndex(point.y / height, wrapV, height);
+                return y * width + x;
+            }
+
+            static Vector2 Inward(Vector2 start, Vector2 side, Vector2 interior)
+            {
+                var normal = new Vector2(-side.y, side.x).normalized;
+                return Vector2.Dot(normal, interior - start) < 0f ? -normal : normal;
             }
         }
 
@@ -274,6 +429,9 @@ namespace TTTPaletteRecolor
                     triangles[index++] = new TriangleVertexIndices(indices[j], indices[j + 2], indices[j + 3]);
             }
 
+            // One call per mesh, submesh and texture transform. Keep this local grouping
+            // out of the persisted island ID so it survives mesh copies and reordering.
+            int drawGroup = islands?.Count ?? 0;
             foreach (var island in IslandUtility.UVtoIsland(triangles, islandUvs))
             {
                 // NDMF can render a copy of the mesh. Match its UV shape and placement.
@@ -295,7 +453,7 @@ namespace TTTPaletteRecolor
                         rasterizer.AddTriangle(a, b, c);
                 }
                 if (islandTriangles != null)
-                    islands.Add(new UvIsland(id, islandTriangles));
+                    islands.Add(new UvIsland(id, islandTriangles, drawGroup));
             }
         }
 
