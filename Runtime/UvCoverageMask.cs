@@ -71,9 +71,12 @@ namespace TTTPaletteRecolor
             IReadOnlyCollection<UvIslandId> selection = null)
         {
             pixels = CreatePixels(canvas, width, height, selection);
-            if (pixels == null)
-                return null;
+            return CreateTexture(pixels, width, height);
+        }
 
+        internal static Texture2D CreateTexture(byte[] pixels, int width, int height)
+        {
+            if (pixels == null) return null;
             var mask = new Texture2D(width, height, TextureFormat.R8, false, true)
             {
                 filterMode = FilterMode.Point,
@@ -254,6 +257,48 @@ namespace TTTPaletteRecolor
             else if (renderer is MeshRenderer && renderer.TryGetComponent<MeshFilter>(out var filter))
                 mesh = filter.sharedMesh;
             return mesh && mesh.subMeshCount > 0;
+        }
+
+        // Mesh references alone miss in-place edits. Hash the actual inputs to rasterization,
+        // including vertex positions used to pair edges on opposite sides of a UV seam.
+        internal static Hash128 LayoutHash(MultiLayerImageCanvas canvas, Texture2D target, int width, int height)
+        {
+            var hash = new Hash128();
+            hash.Append(width);
+            hash.Append(height);
+            hash.Append((int)target.wrapModeU);
+            hash.Append((int)target.wrapModeV);
+            var seen = new HashSet<(Mesh, int, Vector4)>();
+            foreach (var (_, mesh, submesh, transform) in EnumerateDraws(canvas, target))
+            {
+                if (!seen.Add((mesh, submesh, transform))) continue;
+#if UNITY_EDITOR
+                using var meshData = UnityEditor.MeshUtility.AcquireReadOnlyMeshData(mesh);
+#else
+                if (!mesh.isReadable) continue;
+                using var meshData = Mesh.AcquireReadOnlyMeshData(mesh);
+#endif
+                var data = meshData[0];
+                var descriptor = data.GetSubMesh(submesh);
+                hash.Append(submesh);
+                hash.Append(transform.x);
+                hash.Append(transform.y);
+                hash.Append(transform.z);
+                hash.Append(transform.w);
+                hash.Append((int)descriptor.topology);
+                hash.Append(data.vertexCount);
+                hash.Append(descriptor.indexCount);
+                using var uvs = new NativeArray<Vector2>(data.vertexCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+                using var vertices = new NativeArray<Vector3>(data.vertexCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+                using var indices = new NativeArray<int>(descriptor.indexCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+                data.GetUVs(0, uvs);
+                data.GetVertices(vertices);
+                data.GetIndices(indices, submesh, true);
+                hash.Append(uvs);
+                hash.Append(vertices);
+                hash.Append(indices);
+            }
+            return hash;
         }
 
         private static void VisitMesh(Mesh mesh, List<(int submesh, Vector4 transform)> batches, Rasterizer rasterizer,

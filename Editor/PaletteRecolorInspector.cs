@@ -47,7 +47,6 @@ namespace TTTPaletteRecolor.Editor
         private Color[] originalPalette;
         private PaletteColors.Candidate fixedPalette;
         private PaletteMapping[] loadedMappings;
-        private UvIslandId[] analyzedUvSelection = Array.Empty<UvIslandId>();
         private int[] roles;
         private Color[] manualColors;
         private Color baseColor;
@@ -63,12 +62,9 @@ namespace TTTPaletteRecolor.Editor
         private bool showDetails;
         private float lightness;
         private Texture2D input;
-        private Color32[] inputPixels;
+        private Hash128? analyzedInput;
+        private AnalysisInput inputData;
         private Texture2D inputMask;
-        private byte[] inputCoverage;
-        private int[] inputIslands;
-        private readonly List<(int Left, int Right)> inputSeams = new();
-        private readonly List<int> inputDrawGroups = new();
         private PaletteRegions.Analysis inputAnalysis;
         private Texture2D inputRegions;
         private Texture2D before;
@@ -78,6 +74,9 @@ namespace TTTPaletteRecolor.Editor
         private double analyzeAfter;
         private double initializationDeadline;
         private bool analysisPending;
+        private int analysisRevision;
+        private bool analyzing;
+        private Texture2D pendingSnapshot;
         private CancellationTokenSource partSearch;
 
         private PaletteRecolorLayer Layer => (PaletteRecolorLayer)target;
@@ -146,6 +145,8 @@ namespace TTTPaletteRecolor.Editor
 
         private void OnDisable()
         {
+            analysisRevision++;
+            if (pendingSnapshot) DestroyImmediate(pendingSnapshot);
             CancelPartSearch();
             Undo.undoRedoPerformed -= OnUndo;
             EditorApplication.hierarchyChanged -= ScheduleAnalysis;
@@ -160,6 +161,7 @@ namespace TTTPaletteRecolor.Editor
             if (!target) return;
 
             CancelPartSearch();
+            if (analyzing) ScheduleAnalysis();
             ReloadLayerChanges();
             RefreshScenePreview();
         }
@@ -197,14 +199,11 @@ namespace TTTPaletteRecolor.Editor
                 var changedTransform = changed is Component component ? component.transform : (changed as GameObject)?.transform;
                 if (changedTransform != null && (changedTransform.IsChildOf(canvas.transform) ||
                     (changed is Renderer or MeshFilter && changedTransform.IsChildOf(scope))))
-                {
                     ScheduleAnalysis();
-                    return;
-                }
             }
         }
 
-        private bool UvSelectionMatches() => analyzedUvSelection.AsSpan().SequenceEqual(Layer.SelectedUvIslands);
+        private bool UvSelectionMatches() => (inputData?.Selection).AsSpan().SequenceEqual(Layer.SelectedUvIslands);
 
         private void ReloadLayerChanges()
         {
@@ -238,6 +237,7 @@ namespace TTTPaletteRecolor.Editor
         {
             if (!target) return;
 
+            analysisRevision++;
             double now = EditorApplication.timeSinceStartup;
             analyzeAfter = now + AnalysisDelay;
             if (analysisPending) return;
@@ -256,11 +256,12 @@ namespace TTTPaletteRecolor.Editor
             EditorApplication.update -= AnalyzeWhenReady;
         }
 
-        private void AnalyzeWhenReady()
+        private async void AnalyzeWhenReady()
         {
-            if (EditorApplication.isCompiling || EditorApplication.isUpdating ||
+            if (analyzing || EditorApplication.isCompiling || EditorApplication.isUpdating ||
                 EditorApplication.timeSinceStartup < analyzeAfter) return;
 
+            int revision = analysisRevision;
             var canvas = target ? FindCanvas(Layer.transform.parent) : null;
             try
             {
@@ -270,15 +271,22 @@ namespace TTTPaletteRecolor.Editor
                     return;
                 }
 
-                CancelAnalysis();
-                if (canvas) Analyze(canvas);
+                analyzing = true;
+                if (canvas) await Analyze(canvas, revision);
                 else ReleasePreviews();
             }
             catch (Exception ex)
             {
-                CancelAnalysis();
-                SetMessage("MLIC を分析できませんでした。 " + ex.GetBaseException().Message, MessageType.Error);
+                if (revision == analysisRevision)
+                {
+                    analyzedInput = null;
+                    SetMessage("MLIC を分析できませんでした。 " + ex.GetBaseException().Message, MessageType.Error);
+                }
             }
+            finally { analyzing = false; }
+            // A newer request stays scheduled. Never publish or cancel it from an older job.
+            if (revision != analysisRevision) return;
+            CancelAnalysis();
             Repaint();
         }
 
@@ -293,7 +301,7 @@ namespace TTTPaletteRecolor.Editor
             }
 
             EditorGUILayout.LabelField("対象  " + parent.name, EditorStyles.miniLabel);
-            uvSelection.Draw(canvas, before, Layer.SelectedUvIslands, UvSelectionMatches() ? inputCoverage : null, analysisPending,
+            uvSelection.Draw(canvas, before, Layer.SelectedUvIslands, UvSelectionMatches() ? inputData?.Coverage : null, analysisPending,
                 ToggleUvIsland, ClearUvIslandSelection, partSearch != null, FindOrCancelParts);
             if (analysisPending)
                 EditorGUILayout.LabelField("UV から代表色を抽出しています…", EditorStyles.miniLabel);
@@ -314,7 +322,7 @@ namespace TTTPaletteRecolor.Editor
                 EditorGUILayout.HelpBox("Scene ビューで確認するには NDMF のプレビューを有効にしてください。", MessageType.Info);
 
             EditorGUILayout.Space(6);
-            showDetails = EditorGUILayout.Foldout(showDetails, "色の割り当てと画像比較", true);
+            SetShowDetails(EditorGUILayout.Foldout(showDetails, "色の割り当てと画像比較", true));
             if (!showDetails) return;
 
             EditorGUI.BeginChangeCheck();
@@ -386,71 +394,108 @@ namespace TTTPaletteRecolor.Editor
                 : Array.Empty<Color>();
         }
 
-        private void Analyze(MultiLayerImageCanvas canvas)
+        // Capture Unity objects on the editor thread. Only the independent arrays below
+        // are read by the worker, so changing selection cannot mutate an in-flight job.
+        private sealed class AnalysisInput
         {
-            Texture2D snapshot = null;
+            private readonly int width, height;
+            private readonly int[] islands;
+            private readonly List<(int Left, int Right)> seams = new();
+            private readonly List<int> drawGroups = new();
+            internal readonly Color32[] Pixels;
+            internal readonly byte[] Coverage;
+            internal readonly UvIslandId[] Selection;
+
+            internal AnalysisInput(MultiLayerImageCanvas canvas, Texture2D image, Color32[] pixels, UvIslandId[] selection)
+            {
+                width = image.width;
+                height = image.height;
+                Pixels = pixels;
+                Selection = (UvIslandId[])selection.Clone();
+                Coverage = UvCoverageMask.CreatePixels(canvas, width, height, Selection);
+                if (Coverage != null)
+                    islands = UvCoverageMask.CreateIslandMap(canvas, width, height, Selection, seams, drawGroups);
+            }
+
+            internal PaletteRegions.Analysis Analyze(PaletteColors.SourceColor[] colors = null) =>
+                Coverage == null ? null : PaletteRegions.Analyze(Pixels, width, height, Coverage, colors, islands, seams, drawGroups);
+        }
+
+        private async Task Analyze(MultiLayerImageCanvas canvas, int revision)
+        {
+            var snapshot = CanvasSnapshot.Capture(canvas, Layer.transform, PaletteRecolorRenderer.AnalysisSize);
+            pendingSnapshot = snapshot;
             Texture2D display = null;
             try
             {
-                snapshot = CanvasSnapshot.Capture(canvas, Layer.transform, PaletteRecolorRenderer.AnalysisSize);
-                var pixels = snapshot.GetPixels32();
+                // Hierarchy and project changes may concern an unrelated asset. Check the
+                // composite and mesh data so dynamic TTT layer dependencies remain covered.
+                Hash128? key = null;
+                var texture = canvas.TargetTexture?.SelectTexture;
+                if (texture)
+                {
+                    var hash = UvCoverageMask.LayoutHash(canvas, texture, snapshot.width, snapshot.height);
+                    hash.Append(snapshot.GetRawTextureData<byte>());
+                    if (input && analyzedInput == hash && UvSelectionMatches()) return;
+                    key = hash;
+                }
+                var data = new AnalysisInput(canvas, snapshot, snapshot.GetPixels32(), Layer.SelectedUvIslands);
+                var analysis = await Task.Run(() => data.Analyze());
+                if (revision != analysisRevision || !this || !target) return;
+                if (!canvas || canvas != FindCanvas(Layer.transform.parent) ||
+                    !data.Selection.AsSpan().SequenceEqual(Layer.SelectedUvIslands))
+                {
+                    ScheduleAnalysis();
+                    return;
+                }
                 display = MakeDisplayTexture(snapshot.width, snapshot.height);
-                display.SetPixels32(pixels);
+                display.SetPixels32(data.Pixels);
                 display.Apply(false, true);
                 if (input) DestroyImmediate(input);
                 if (before) DestroyImmediate(before);
                 uvSelection.Release();
                 input = snapshot;
-                inputPixels = pixels;
                 before = display;
                 snapshot = display = null;
-                AnalyzeCoverage(canvas);
+                ApplyAnalysis(data, analysis, updateMappings: true, recordMappingUndo: true);
+                analyzedInput = key;
             }
             finally
             {
-                if (snapshot != null) DestroyImmediate(snapshot);
+                pendingSnapshot = null;
+                if (snapshot) DestroyImmediate(snapshot);
                 if (display != null) DestroyImmediate(display);
             }
         }
 
         private void AnalyzeCoverage(MultiLayerImageCanvas canvas, bool updateMappings = true, bool recordMappingUndo = true)
         {
-            var selection = Layer.SelectedUvIslands;
-            var previousMappings = Layer.Mappings;
-            var mask = UvCoverageMask.Create(canvas, input.width, input.height, out var coverage, selection);
-            bool coverageChanged = !inputCoverage.AsSpan().SequenceEqual(coverage);
-            if (inputMask) DestroyImmediate(inputMask);
-            inputMask = mask;
-            inputCoverage = coverage;
-            analyzedUvSelection = (UvIslandId[])selection.Clone();
+            // A click and its remapping belong to the same Undo operation.
+            var data = new AnalysisInput(canvas, input, inputData.Pixels, Layer.SelectedUvIslands);
+            ApplyAnalysis(data, data.Analyze(), updateMappings, recordMappingUndo);
+        }
 
-            if (inputRegions) DestroyImmediate(inputRegions);
-            inputRegions = null;
-            inputSeams.Clear();
-            inputDrawGroups.Clear();
-            inputIslands = mask ? UvCoverageMask.CreateIslandMap(canvas, input.width, input.height, selection,
-                inputSeams, inputDrawGroups) : null;
-            inputAnalysis = mask
-                ? PaletteRegions.Analyze(inputPixels, input.width, input.height, coverage, islandMap: inputIslands,
-                    seamTexels: inputSeams, drawGroups: inputDrawGroups)
-                : null;
+        private void ApplyAnalysis(AnalysisInput data, PaletteRegions.Analysis analysis, bool updateMappings, bool recordMappingUndo)
+        {
+            analyzedInput = null;
+            var previousMappings = Layer.Mappings;
+            bool coverageChanged = !(inputData?.Coverage).AsSpan().SequenceEqual(data.Coverage);
+            ReleaseComparison();
+            inputData = data;
+            inputAnalysis = analysis;
             sources = inputAnalysis?.Sources ?? Array.Empty<PaletteColors.SourceColor>();
-            if (sources.Length > 0)
-                inputRegions = PaletteRecolorRenderer.CreateRegionMap(inputAnalysis, input.width, input.height, coverage);
             roles = new int[sources.Length];
             manualColors = new Color[sources.Length];
             ReadPaletteSettings(previousMappings);
             message = null;
             if (sources.Length == 0)
             {
-                if (after) DestroyImmediate(after);
-                after = null;
                 string emptyMessage;
-                if (selection.Length > 0)
-                    emptyMessage = mask ? "選択した UV に補正位置より下の可視色がありません。" :
+                if (data.Selection.Length > 0)
+                    emptyMessage = data.Coverage != null ? "選択した UV に補正位置より下の可視色がありません。" :
                         "選択した UV が見つかりません。選択をクリアするか、対象のメッシュを確認してください。";
                 else
-                    emptyMessage = mask ? "使用中の UV 内に、補正位置より下の可視色がありません。" :
+                    emptyMessage = data.Coverage != null ? "使用中の UV 内に、補正位置より下の可視色がありません。" :
                         "対象テクスチャを使うメッシュの UV が見つかりません。";
                 SetMessage(emptyMessage, MessageType.Warning);
                 if (coverageChanged && previousMappings.Length > 0) RefreshScenePreview();
@@ -492,13 +537,13 @@ namespace TTTPaletteRecolor.Editor
             {
                 DinoFeatures.CheckModel();
                 var texture = canvas.TargetTexture.SelectTexture;
-                var pixels = inputPixels;
+                var pixels = inputData.Pixels;
                 var parts = new PalettePartMask(canvas, input.width, input.height, pixels);
                 var features = await DinoFeatures.Extract(canvas, input, pixels, parts, search.Token);
                 if (search.IsCancellationRequested || !target || !selection.AsSpan().SequenceEqual(Layer.SelectedUvIslands)) return;
                 if (!canvas || canvas != FindCanvas(Layer.transform.parent) || texture != canvas.TargetTexture.SelectTexture ||
                     analysisPending || !input || !parts.Matches(canvas) ||
-                    (!ReferenceEquals(pixels, inputPixels) && !System.Linq.Enumerable.SequenceEqual(pixels, inputPixels)))
+                    (!ReferenceEquals(pixels, inputData.Pixels) && !System.Linq.Enumerable.SequenceEqual(pixels, inputData.Pixels)))
                 {
                     SetMessage("解析中に対象が変わったため、UV 選択を保持しました。再度解析してください。", MessageType.Info);
                     return;
@@ -819,9 +864,25 @@ namespace TTTPaletteRecolor.Editor
             }
         }
 
+        private void SetShowDetails(bool value)
+        {
+            if (showDetails == value) return;
+            showDetails = value;
+            if (showDetails) RefreshAfter();
+            else ReleaseComparison();
+        }
+
+        private void ReleaseComparison()
+        {
+            if (after) DestroyImmediate(after);
+            if (inputRegions) DestroyImmediate(inputRegions);
+            if (inputMask) DestroyImmediate(inputMask);
+            after = inputRegions = inputMask = null;
+        }
+
         private void RefreshAfter()
         {
-            if (input == null) return;
+            if (!showDetails || input == null) return;
 
             var active = RenderTexture.active;
             var result = RenderTexture.GetTemporary(input.width, input.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
@@ -831,15 +892,18 @@ namespace TTTPaletteRecolor.Editor
             {
                 var mappings = Layer.MappingsWithBase();
                 var analysis = inputAnalysis;
-                if (inputMask && PaletteRecolorRenderer.HasChanges(mappings))
+                if (inputData.Coverage != null && PaletteRecolorRenderer.HasChanges(mappings))
                 {
+                    if (!inputMask)
+                        inputMask = UvCoverageMask.CreateTexture(inputData.Coverage, input.width, input.height);
                     if (!SourcesMatch(mappings))
                     {
-                        analysis = PaletteRegions.Analyze(inputPixels, input.width, input.height, inputCoverage,
-                            PaletteRecolorRenderer.GetSources(mappings), inputIslands, inputSeams, inputDrawGroups);
-                        savedRegionMap = PaletteRecolorRenderer.CreateRegionMap(analysis, input.width, input.height, inputCoverage);
+                        analysis = inputData.Analyze(PaletteRecolorRenderer.GetSources(mappings));
+                        savedRegionMap = PaletteRecolorRenderer.CreateRegionMap(analysis, input.width, input.height, inputData.Coverage);
                     }
-                    mappings = PaletteColors.AlignSavedShades(analysis, mappings);
+                    else if (!inputRegions)
+                        inputRegions = PaletteRecolorRenderer.CreateRegionMap(analysis, input.width, input.height, inputData.Coverage);
+                    mappings = PaletteColors.AlignSavedShades(analysis.Sources, analysis.Boundaries, mappings);
                 }
                 PaletteRecolorRenderer.Draw(input, result, inputMask, savedRegionMap ? savedRegionMap : inputRegions,
                     mappings, Layer.Lightness, patterns: analysis?.Patterns, palette: Layer);
@@ -947,17 +1011,12 @@ namespace TTTPaletteRecolor.Editor
         private void ReleasePreviews()
         {
             uvSelection.Release();
+            ReleaseComparison();
             if (input != null) DestroyImmediate(input);
-            if (inputMask != null) DestroyImmediate(inputMask);
-            if (inputRegions != null) DestroyImmediate(inputRegions);
             if (before != null) DestroyImmediate(before);
-            if (after != null) DestroyImmediate(after);
-            input = inputMask = inputRegions = before = after = null;
-            inputPixels = null;
-            inputCoverage = null;
-            inputIslands = null;
-            inputSeams.Clear();
-            inputDrawGroups.Clear();
+            input = before = null;
+            inputData = null;
+            analyzedInput = null;
             inputAnalysis = null;
         }
     }

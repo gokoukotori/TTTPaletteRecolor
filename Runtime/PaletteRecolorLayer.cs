@@ -64,6 +64,32 @@ namespace TTTPaletteRecolor
         [SerializeField] private RegionPalette regionPalette = new RegionPalette();
         [SerializeField] private UvIslandId[] selectedUvIslands = Array.Empty<UvIslandId>();
 
+        [NonSerialized] private PreviewAnalysis preview;
+
+        private sealed class PreviewAnalysis
+        {
+            internal Hash128 Input;
+            internal UvIslandId[] Selection;
+            internal byte[] Coverage;
+            internal byte[] Occupancy;
+            internal Color32[] RegionMap;
+            internal PaletteColors.SourceColor[] Sources;
+            internal float[,] Boundaries;
+            internal PalettePatterns Patterns;
+
+            internal bool Matches(Hash128 input, UvIslandId[] selection, PaletteMapping[] mappings)
+            {
+                if (Input != input || !Selection.AsSpan().SequenceEqual(selection) ||
+                    Sources.Length != mappings.Length) return false;
+                for (int i = 0; i < mappings.Length; i++)
+                    if (!Sources[i].Color.Equals(mappings[i].Source) || Sources[i].Share != mappings[i].Share)
+                        return false;
+                return true;
+            }
+        }
+
+        private void OnDisable() => preview = null;
+
         internal PaletteMapping[] Mappings => regionPalette.mappings;
         internal float Lightness => regionPalette.lightness;
         internal Color BaseColor => regionPalette.baseColor;
@@ -88,14 +114,59 @@ namespace TTTPaletteRecolor
             regionPalette.lightness = targetLightness;
         }
 
+        private PreviewAnalysis AnalyzeCanvas(MultiLayerImageCanvas parent, RenderTexture canvas,
+            Texture2D target, PaletteMapping[] mappings, int width, int height)
+        {
+            // Bound retained memory to one preview per layer. Larger build textures are transient.
+            bool cacheable = canvas.width <= 1024 && canvas.height <= 1024;
+            var selection = SelectedUvIslands;
+            var input = PaletteRecolorRenderer.ReadInput(canvas, width, height);
+            try
+            {
+                Hash128 key = default;
+                if (cacheable)
+                {
+                    key = UvCoverageMask.LayoutHash(parent, target, canvas.width, canvas.height);
+                    key.Append((int)target.filterMode);
+                    // TTT reuses render targets. Compare the actual composited pixels.
+                    key.Append(input.GetRawTextureData<byte>());
+                    if (preview != null && preview.Matches(key, selection, mappings)) return preview;
+                }
+                var coverage = UvCoverageMask.CreatePixels(parent, canvas.width, canvas.height, selection);
+                if (coverage == null) return null;
+                var sampled = width == canvas.width && height == canvas.height
+                    ? coverage : UvCoverageMask.CreatePixels(parent, width, height, selection);
+                if (sampled == null) return null;
+                var seams = new List<(int Left, int Right)>();
+                var groups = new List<int>();
+                var islands = UvCoverageMask.CreateIslandMap(parent, width, height, selection, seams, groups);
+                var analysis = PaletteRegions.Analyze(input.GetPixels32(), width, height, sampled,
+                    PaletteRecolorRenderer.GetSources(mappings), islands, seams, groups);
+                var result = new PreviewAnalysis
+                {
+                    Input = key, Selection = (UvIslandId[])selection.Clone(), Coverage = coverage,
+                    Occupancy = target.filterMode != FilterMode.Point && selection.Length > 0
+                        ? UvCoverageMask.CreatePixels(parent, canvas.width, canvas.height, null) : null,
+                    RegionMap = PaletteRecolorRenderer.EncodeRegions(analysis, sampled),
+                    Sources = analysis.Sources, Boundaries = analysis.Boundaries, Patterns = analysis.Patterns
+                };
+                if (cacheable) preview = result;
+                return result;
+            }
+            finally { Object.DestroyImmediate(input); }
+        }
+
         public void GrabBlending(RenderTexture canvas)
         {
             var mappings = MappingsWithBase();
             if (!enabled || !PaletteRecolorRenderer.HasChanges(mappings)) return;
 
             var parentCanvas = GetComponentInParent<MultiLayerImageCanvas>();
-            var coverage = UvCoverageMask.Create(parentCanvas, canvas.width, canvas.height, out var coveragePixels, selectedUvIslands);
-            if (!coverage) return;
+            var target = parentCanvas ? parentCanvas.TargetTexture?.SelectTexture : null;
+            if (!target) return;
+            var (width, height) = PaletteRecolorRenderer.AnalysisDimensions(canvas.width, canvas.height);
+            var regions = AnalyzeCanvas(parentCanvas, canvas, target, mappings, width, height);
+            if (regions == null) return;
 
             var descriptor = canvas.descriptor;
             descriptor.enableRandomWrite = false;
@@ -103,28 +174,16 @@ namespace TTTPaletteRecolor
             descriptor.useMipMap = false;
             descriptor.autoGenerateMips = false;
             RenderTexture result = null;
-            Texture2D input = null;
+            Texture2D coverage = null;
             Texture2D regionMap = null;
             Texture2D allUvCoverage = null;
             try
             {
-                var (width, height) = PaletteRecolorRenderer.AnalysisDimensions(canvas.width, canvas.height);
-                var sampledCoverage = width == canvas.width && height == canvas.height
-                    ? coveragePixels : UvCoverageMask.CreatePixels(parentCanvas, width, height, selectedUvIslands);
-                if (sampledCoverage == null) return;
-
-                input = PaletteRecolorRenderer.ReadInput(canvas, width, height);
-                var seams = new List<(int Left, int Right)>();
-                var drawGroups = new List<int>();
-                var islands = UvCoverageMask.CreateIslandMap(parentCanvas, width, height, selectedUvIslands, seams, drawGroups);
-                var regions = PaletteRegions.Analyze(input.GetPixels32(), width, height, sampledCoverage,
-                    PaletteRecolorRenderer.GetSources(mappings), islands, seams, drawGroups);
-                regionMap = PaletteRecolorRenderer.CreateRegionMap(regions, width, height, sampledCoverage);
-                mappings = PaletteColors.AlignSavedShades(regions, mappings);
-                var target = parentCanvas.TargetTexture.SelectTexture;
+                coverage = UvCoverageMask.CreateTexture(regions.Coverage, canvas.width, canvas.height);
+                regionMap = PaletteRecolorRenderer.CreateRegionMap(regions.RegionMap, width, height);
+                mappings = PaletteColors.AlignSavedShades(regions.Sources, regions.Boundaries, mappings);
                 bool padUvEdges = target.filterMode != FilterMode.Point;
-                if (padUvEdges && SelectedUvIslands.Length > 0)
-                    allUvCoverage = UvCoverageMask.Create(parentCanvas, canvas.width, canvas.height, out _);
+                allUvCoverage = UvCoverageMask.CreateTexture(regions.Occupancy, canvas.width, canvas.height);
                 var repeatAxes = new Vector2(target.wrapModeU == TextureWrapMode.Repeat ? 1f : 0f,
                     target.wrapModeV == TextureWrapMode.Repeat ? 1f : 0f);
                 result = RenderTexture.GetTemporary(descriptor);
@@ -135,7 +194,6 @@ namespace TTTPaletteRecolor
             finally
             {
                 if (result) RenderTexture.ReleaseTemporary(result);
-                if (input) Object.DestroyImmediate(input);
                 if (regionMap) Object.DestroyImmediate(regionMap);
                 if (allUvCoverage) Object.DestroyImmediate(allUvCoverage);
                 Object.DestroyImmediate(coverage);
@@ -233,7 +291,7 @@ namespace TTTPaletteRecolor
             }
         }
 
-        internal static Texture2D CreateRegionMap(PaletteRegions.Analysis regions, int width, int height, byte[] coverage)
+        internal static Color32[] EncodeRegions(PaletteRegions.Analysis regions, byte[] coverage)
         {
             var pixels = new Color32[regions.Labels.Length];
             for (int i = 0; i < pixels.Length; i++)
@@ -255,6 +313,14 @@ namespace TTTPaletteRecolor
                 pixels[i] = new Color32(label, regions.Strength[i], mask, anchor);
             }
 
+            return pixels;
+        }
+
+        internal static Texture2D CreateRegionMap(PaletteRegions.Analysis regions, int width, int height, byte[] coverage) =>
+            CreateRegionMap(EncodeRegions(regions, coverage), width, height);
+
+        internal static Texture2D CreateRegionMap(Color32[] pixels, int width, int height)
+        {
             var map = new Texture2D(width, height, TextureFormat.RGBA32, false, true)
             {
                 filterMode = FilterMode.Point,

@@ -161,8 +161,11 @@ namespace TTTPaletteRecolor
             foreach (int i in panel)
             {
                 var d = lab[i] - mean;
-                variance += Vector3.Scale(d, d);
-                covariance += new Vector2(d.y, d.z) * d.x;
+                variance.x += d.x * d.x;
+                variance.y += d.y * d.y;
+                variance.z += d.z * d.z;
+                covariance.x += d.y * d.x;
+                covariance.y += d.z * d.x;
             }
             variance /= panel.Count;
             covariance /= panel.Count;
@@ -181,12 +184,13 @@ namespace TTTPaletteRecolor
                 int n = 0;
                 foreach (int i in panel)
                 {
-                    if (Vector2.Dot(Project(lab[i], slope) - center, axis) > 0)
+                    var color = lab[i];
+                    if (FirstInk(color, slope, center, axis))
                     {
-                        first += lab[i];
+                        first += color;
                         n++;
                     }
-                    else second += lab[i];
+                    else second += color;
                 }
                 if (Mathf.Min(n, panel.Count - n) < panel.Count * 0.15f) return false;
                 first /= n;
@@ -211,7 +215,7 @@ namespace TTTPaletteRecolor
             foreach (int i in panel)
             {
                 var color = lab[i];
-                if (Vector2.Dot(Project(color, slope) - center, axis) > 0)
+                if (FirstInk(color, slope, center, axis))
                 {
                     if (color.x >= first.x) { a += color; na++; }
                 }
@@ -229,6 +233,12 @@ namespace TTTPaletteRecolor
 
         private static Vector2 Project(Vector3 color, Vector2 slope) =>
             new Vector2(color.y, color.z) - slope * color.x;
+
+        // Keep the same operation order as Dot(Project(color, slope) - center, axis).
+        // This test runs once per pixel on each iteration and again on both scan axes.
+        private static bool FirstInk(Vector3 color, Vector2 slope, Vector2 center, Vector2 axis) =>
+            (color.y - slope.x * color.x - center.x) * axis.x +
+            (color.z - slope.y * color.x - center.y) * axis.y > 0f;
 
         private struct ScanLine
         {
@@ -280,7 +290,7 @@ namespace TTTPaletteRecolor
                 foreach (int i in panel)
                 {
                     int x = i % width, y = i / width;
-                    bool ink = Vector2.Dot(Project(lab[i], slope) - center, axis) > 0;
+                    bool ink = FirstInk(lab[i], slope, center, axis);
                     lines[vertical ? x : y].Add(vertical ? y : x, ink);
                 }
                 int active = 0, repeated = 0, bounded = 0;

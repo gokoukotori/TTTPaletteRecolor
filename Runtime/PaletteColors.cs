@@ -174,14 +174,13 @@ namespace TTTPaletteRecolor
             }
         }
 
-        internal static PaletteMapping[] AlignSavedShades(PaletteRegions.Analysis analysis, PaletteMapping[] mappings)
+        internal static PaletteMapping[] AlignSavedShades(SourceColor[] sources, float[,] boundaries, PaletteMapping[] mappings)
         {
-            var sources = analysis.Sources;
             if (sources.Length != mappings.Length || sources.Length < 2) return mappings;
             var labs = Array.ConvertAll(sources, source => ToLab(source.Color));
             var fixedChoices = Array.ConvertAll(mappings, mapping => mapping.Role != 0);
             var targets = Array.ConvertAll(mappings, mapping => mapping.Target);
-            if (!AlignAutomaticShades(sources, labs, analysis.Boundaries, fixedChoices, targets))
+            if (!AlignAutomaticShades(sources, labs, boundaries, fixedChoices, targets))
                 return mappings;
 
             var result = (PaletteMapping[])mappings.Clone();

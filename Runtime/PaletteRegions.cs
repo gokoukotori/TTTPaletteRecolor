@@ -140,6 +140,9 @@ namespace TTTPaletteRecolor
             int length = pixels.Length;
             var lab = new Vector3[length];
             var parents = new int[length];
+            // Repeated texels are common on clothing. A collision only evicts the old
+            // value: check the full RGB key before reusing a conversion. Alpha controls area.
+            var colors = new (int Key, Vector3 Lab)[length >= 4096 ? 4096 : 64];
             for (int i = 0; i < length; i++)
             {
                 if ((coverage != null && coverage[i] == 0) || pixels[i].a < 13)
@@ -148,7 +151,11 @@ namespace TTTPaletteRecolor
                     continue;
                 }
                 parents[i] = -1;
-                lab[i] = PaletteColors.ToLab(pixels[i]);
+                var pixel = pixels[i];
+                int key = (pixel.r << 16 | pixel.g << 8 | pixel.b) + 1;
+                ref var entry = ref colors[(pixel.r * 31 + pixel.g * 131 + pixel.b) & (colors.Length - 1)];
+                if (entry.Key != key) entry = (key, PaletteColors.ToLab(pixel));
+                lab[i] = entry.Lab;
             }
 
             var edges = new byte[length];
@@ -182,12 +189,12 @@ namespace TTTPaletteRecolor
                     Join(parents, index, index + width);
             }
 
-            var regions = new Region[length];
+            var regions = CompactRegions(parents);
             float totalArea = 0f;
             for (int i = 0; i < length; i++)
             {
                 if (parents[i] == Outside) continue;
-                ref Region region = ref regions[RootOf(parents, i)];
+                ref Region region = ref regions[parents[i]];
                 float area = pixels[i].a / 255f;
                 region.Area += area;
                 region.Lightness += lab[i].x * area;
@@ -196,7 +203,7 @@ namespace TTTPaletteRecolor
             if (totalArea == 0f)
                 return new Analysis(Array.Empty<PaletteColors.SourceColor>(), length);
 
-            for (int i = 0; i < length; i++)
+            for (int i = 0; i < regions.Length; i++)
             {
                 ref Region region = ref regions[i];
                 if (region.Area <= 0f) continue;
@@ -208,14 +215,14 @@ namespace TTTPaletteRecolor
             for (int i = 0; i < length; i++)
             {
                 if (parents[i] == Outside) continue;
-                ref Region region = ref regions[RootOf(parents, i)];
+                ref Region region = ref regions[parents[i]];
                 if (lab[i].x + 0.001f < region.Lightness) continue;
                 Color32 pixel = pixels[i];
                 float area = pixel.a / 255f;
                 region.RepresentativeArea += area;
                 region.Rgb += new Vector3(pixel.r, pixel.g, pixel.b) * (area / 255f);
             }
-            for (int i = 0; i < length; i++)
+            for (int i = 0; i < regions.Length; i++)
             {
                 ref Region region = ref regions[i];
                 if (region.RepresentativeArea <= 0f) continue;
@@ -243,7 +250,7 @@ namespace TTTPaletteRecolor
 
             var anchoredArea = new float[count];
             bool hasShadeMatches = false;
-            for (int i = 0; i < length; i++)
+            for (int i = 0; i < regions.Length; i++)
             {
                 ref Region region = ref regions[i];
                 if (region.RepresentativeArea <= 0f) continue;
@@ -253,7 +260,7 @@ namespace TTTPaletteRecolor
                     anchoredArea[region.Label] += region.Area * (region.Strength / 255f);
             }
 
-            for (int i = 0; i < length; i++)
+            for (int i = 0; i < regions.Length; i++)
             {
                 ref Region region = ref regions[i];
                 if (region.RepresentativeArea <= 0f) continue;
@@ -278,7 +285,7 @@ namespace TTTPaletteRecolor
             for (int i = 0; i < length; i++)
             {
                 if (parents[i] == Outside) continue;
-                ref Region region = ref regions[RootOf(parents, i)];
+                ref Region region = ref regions[parents[i]];
                 // Keep ambiguous candidates out of the palette statistics. Their targets
                 // can change without rebuilding the inspector's cached region map.
                 if (region.Tie.Others != 0)
@@ -309,7 +316,7 @@ namespace TTTPaletteRecolor
                 for (int i = 0; i < length; i++)
                 {
                     if (parents[i] == Outside) continue;
-                    ref Region region = ref regions[RootOf(parents, i)];
+                    ref Region region = ref regions[parents[i]];
                     if (region.RepresentativeArea <= 0f || region.ShadeLabel == Unknown ||
                         region.Strength == byte.MaxValue) continue;
                     result.Labels[i] = region.ShadeLabel;
@@ -1154,8 +1161,8 @@ namespace TTTPaletteRecolor
                 ref Region region = ref regions[i];
                 // Match the entire shadow region when several points across a real mesh seam
                 // agree on the original texture color and on the neighboring base assignment.
-                if (region.ShadeSeamSamples < 3 || region.ShadeSeamSamples * 2 < region.SeamSamples) continue;
-                region.SeamAnchor = (byte)(anchors[result.Labels[i]] + 1);
+                if (region.ShadeSeamSamples < 3 || region.ShadeSeamSamples * 2 < region.SeamSamples)
+                    region.SeamAnchor = 0;
             }
 
             for (int y = 0; y < height; y++)
@@ -1172,7 +1179,7 @@ namespace TTTPaletteRecolor
             for (int i = 0; i < result.Labels.Length; i++)
             {
                 if (result.Labels[i] == Unknown) continue;
-                ref Region region = ref regions[RootOf(parents, i)];
+                ref Region region = ref regions[parents[i]];
                 byte anchor = region.SeamAnchor;
                 if (anchor == 0 && region.AdjacentSamples >= 3 && region.AdjacentAnchor != Unknown)
                     anchor = region.AdjacentAnchor;
@@ -1183,10 +1190,12 @@ namespace TTTPaletteRecolor
 
             void Consider(int shade, bool matchesAnchor)
             {
-                ref Region region = ref regions[RootOf(parents, shade)];
+                ref Region region = ref regions[parents[shade]];
                 region.SeamSamples++;
                 if (!matchesAnchor) return;
                 region.ShadeSeamSamples++;
+                // All pixels in the region share this label, including any shade override.
+                region.SeamAnchor = (byte)(anchors[result.Labels[shade]] + 1);
                 hasMatchingSeam = true;
             }
 
@@ -1196,8 +1205,8 @@ namespace TTTPaletteRecolor
                 int rightLabel = result.Labels[right];
                 if (rightLabel == Unknown ||
                     (lab[left] - lab[right]).sqrMagnitude > 0.012f * 0.012f) return;
-                int leftRoot = RootOf(parents, left);
-                int rightRoot = RootOf(parents, right);
+                int leftRoot = parents[left];
+                int rightRoot = parents[right];
                 if (leftRoot == rightRoot) return;
                 ref Region leftRegion = ref regions[leftRoot];
                 ref Region rightRegion = ref regions[rightRoot];
@@ -1242,8 +1251,8 @@ namespace TTTPaletteRecolor
             var pending = new Queue<(int Index, float Midpoint)>();
             foreach (var (left, right) in transitions)
             {
-                if (regions[RootOf(parents, left)].GradientSamples >= MinimumGradientSamples ||
-                    regions[RootOf(parents, right)].GradientSamples >= MinimumGradientSamples ||
+                if (regions[parents[left]].GradientSamples >= MinimumGradientSamples ||
+                    regions[parents[right]].GradientSamples >= MinimumGradientSamples ||
                     result.Labels[left] == Unknown || result.Labels[right] == Unknown) continue;
                 float midpoint = (result.Strength[left] + result.Strength[right]) * 0.5f;
                 Enqueue(left, midpoint);
@@ -1262,7 +1271,7 @@ namespace TTTPaletteRecolor
                     var (index, midpoint) = pending.Dequeue();
                     result.Strength[index] = (byte)Mathf.RoundToInt(Mathf.Lerp(result.Strength[index], midpoint, weight));
                     if (distance + 1 >= radius) continue;
-                    int root = RootOf(parents, index);
+                    int root = parents[index];
                     int x = index % width;
                     if (x > 0) Extend(index - 1, root, midpoint);
                     if (x + 1 < width) Extend(index + 1, root, midpoint);
@@ -1294,7 +1303,7 @@ namespace TTTPaletteRecolor
                 int weak = strong == index ? next : index;
                 if (result.Strength[strong] != byte.MaxValue || result.Ties == null ||
                     result.Ties[strong].Others != 0 || result.Ties[weak].Others == 0) return;
-                if (++regions[RootOf(parents, weak)].GradientSamples >= MinimumGradientSamples)
+                if (++regions[parents[weak]].GradientSamples >= MinimumGradientSamples)
                     hasGradients = true;
             }
 
@@ -1302,7 +1311,7 @@ namespace TTTPaletteRecolor
 
             void Extend(int index, int root, float midpoint)
             {
-                if ((edges[index] & TransitionVisited) == 0 && parents[index] != Outside && RootOf(parents, index) == root)
+                if ((edges[index] & TransitionVisited) == 0 && parents[index] == root)
                     Enqueue(index, midpoint);
             }
 
@@ -1333,7 +1342,7 @@ namespace TTTPaletteRecolor
                 if (parents[i] == Outside || result.Ties[i].Others == 0 ||
                     (result.ShadeAnchors?[i] ?? 0) != 0 || (result.EdgePairs?[i] ?? 0) != 0 ||
                     (result.Patterns?.ModelAt(i) ?? 0) != 0) continue;
-                int root = RootOf(parents, i);
+                int root = parents[i];
                 if (regions[root].GradientSamples >= MinimumGradientSamples)
                 {
                     result.Labels[i] = result.Ties[i].Closest;
@@ -1355,12 +1364,12 @@ namespace TTTPaletteRecolor
             {
                 var tie = result.Ties[piece];
                 if (tie.Others == 0) return;
-                int root = RootOf(parents, piece);
+                int root = parents[piece];
                 if (regions[root].GradientSamples >= MinimumGradientSamples) return;
                 joins.TryGetValue(root, out var join);
                 join.Total++;
                 byte label = result.Ties[neighbor].Closest;
-                if (regions[RootOf(parents, neighbor)].GradientSamples >= MinimumGradientSamples &&
+                if (regions[parents[neighbor]].GradientSamples >= MinimumGradientSamples &&
                     (label == tie.Closest || (tie.Others & OtherColorBit(tie.Closest, label)) != 0) &&
                     (lab[piece] - lab[neighbor]).sqrMagnitude <= 0.012f * 0.012f)
                 {
@@ -1554,6 +1563,26 @@ namespace TTTPaletteRecolor
             if (parents[leftRoot] > parents[rightRoot]) (leftRoot, rightRoot) = (rightRoot, leftRoot);
             parents[leftRoot] += parents[rightRoot];
             parents[rightRoot] = leftRoot;
+        }
+
+        private static Region[] CompactRegions(int[] parents)
+        {
+            // Number roots in pixel order to preserve accumulation and palette tie-breaking.
+            // Negative IDs still terminate RootOf while we propagate them to the children.
+            int count = 0;
+            for (int i = 0; i < parents.Length; i++)
+                if (parents[i] < 0 && parents[i] != Outside)
+                    parents[i] = ~count++;
+
+            for (int i = 0; i < parents.Length; i++)
+                if (parents[i] >= 0)
+                    parents[i] = parents[RootOf(parents, i)];
+
+            // Reuse the forest as a direct pixel-to-region map from here on.
+            for (int i = 0; i < parents.Length; i++)
+                if (parents[i] != Outside)
+                    parents[i] = ~parents[i];
+            return new Region[count];
         }
 
         private static void CountBoundary(Analysis result, int left, int right)
