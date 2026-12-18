@@ -220,6 +220,7 @@ namespace TTTPaletteRecolor
         private static readonly int PatternDark = Shader.PropertyToID("_PatternDark");
         private static readonly int PatternBase = Shader.PropertyToID("_PatternBase");
         private static readonly int PatternPair = Shader.PropertyToID("_PatternPair");
+        private static readonly int FirstPlaid = Shader.PropertyToID("_FirstPlaid");
 
         internal static (int width, int height) AnalysisDimensions(int width, int height)
         {
@@ -399,10 +400,14 @@ namespace TTTPaletteRecolor
                     Vector4 pair = PaletteColors.ToLab(palette.SecondaryColor);
                     pair.w = patterns.PrintCount;
                     material.SetVector(PatternPair, pair);
+                }
+                else material.SetVector(PatternBase, Vector4.zero);
+                material.SetInt(FirstPlaid, patterns?.FirstPlaid ?? 65);
+                if (patterns != null)
+                {
                     material.SetVectorArray(PatternLight, patterns.Light);
                     material.SetVectorArray(PatternDark, patterns.Dark);
                 }
-                else material.SetVector(PatternBase, Vector4.zero);
                 material.SetInt(ColorCount, count);
                 material.SetFloat(Lightness, Mathf.Clamp01(lightness));
                 material.SetTexture(UvCoverage, coverage);

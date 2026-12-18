@@ -12,6 +12,7 @@ namespace TTTPaletteRecolor
         private const float WideEdge = 0.020f;
         private const float GentleStep = 0.005f;
         private const int MinimumGradientSamples = 3;
+        private const float MaxShadowStep = 0.12f;
         private const byte RightEdge = 1;
         private const byte UpperEdge = 2;
         private const byte Neutral = 4;
@@ -31,6 +32,7 @@ namespace TTTPaletteRecolor
         private const int PreserveTrim = -1;
         private const float SeamHueRange = 32f;
         private const int StitchRadius = 2;
+        private const int BorderRadius = 5;
         // Ordered edge pairs end at 119. The last eight model IDs identify
         // thread colours; the cloth stays in the shade anchor.
         private const byte StitchModel = 120;
@@ -61,7 +63,7 @@ namespace TTTPaletteRecolor
             {
                 if ((ShadeAnchors?[index] ?? 0) != 0 || !TrySetShadeWeight(index, weight)) return;
                 ShadeAnchors ??= new byte[Labels.Length];
-                // The zero index with the shared flag means neutral trim next to a colored face.
+                // The zero index with the shared flag protects neutral trim from automatic tints.
                 ShadeAnchors[index] = (byte)(SharedShade | (label + 1));
             }
 
@@ -326,7 +328,7 @@ namespace TTTPaletteRecolor
             bool hasGradients = FindStrengthTransitions(result, lab, width, height, edges, parents, islandMap, regions);
             FindNeutralShadeAnchors(result, lab, width, height, parents, islandMap, regions, tones, seamTexels);
             var islands = islandMap == null ? null :
-                FindSharedShades(result, lab, parents, islandMap, width, tones, seamTexels, drawGroups);
+                FindSharedShades(result, pixels, lab, parents, islandMap, width, tones, seamTexels, drawGroups);
             if (islands != null)
                 FindFabricGradients(result, lab, width, parents, islandMap, islands, edges, tones, seamTexels);
             if (count >= 2)
@@ -343,6 +345,9 @@ namespace TTTPaletteRecolor
         {
             static Vector3 Rgb(Color c) => new Vector3(c.r, c.g, c.b);
             var colors = Array.ConvertAll(result.Sources, source => Rgb(source.Color));
+            const float minSpan = 0.25f;
+            const float tolerance = 0.05f;
+            const int maxDistance = 4;
             var stable = new byte[pixels.Length]; // label + 1, zero for possible mixtures
             for (int i = 0; i < pixels.Length; i++)
             {
@@ -381,12 +386,70 @@ namespace TTTPaletteRecolor
                 if (y > 0 && y + 2 < height && stable[i + width] != stable[i]) Check(i, width, height - y);
             }
 
+            // A pointed print can be thinner than one analysis texel. Continue
+            // verified edges a few samples into the tip, where only mixtures
+            // remain and a shorter pair can mistake one of them for a third ink.
+            var pairs = result.EdgePairs;
+            if (pairs == null) return;
+            var pending = new Queue<(int Index, byte Pair)>();
+            for (int i = 0; i < pairs.Length; i++)
+                if (pairs[i] != 0 && pairs[i] < StitchModel && SpanSquared(pairs[i]) >= 4 * minSpan * minSpan)
+                    pending.Enqueue((i, pairs[i]));
+            for (int distance = 0; distance < maxDistance && pending.Count > 0; distance++)
+            {
+                int count = pending.Count;
+                while (count-- > 0)
+                {
+                    var (i, pair) = pending.Dequeue();
+                    if (pairs[i] != pair) continue; // A replacement belongs to the next distance step.
+                    int a = (pair >> 3) & 7, b = pair & 7;
+                    var axis = colors[b] - colors[a];
+                    float length2 = axis.sqrMagnitude;
+                    int x = i % width;
+                    if (x > 0) Extend(i - 1);
+                    if (x + 1 < width) Extend(i + 1);
+                    if (i >= width) Extend(i - width);
+                    if (i + width < pixels.Length) Extend(i + width);
+
+                    void Extend(int j)
+                    {
+                        byte previous = pairs[j];
+                        if (previous == pair || !SameIsland(i, j, parents, islandMap)) return;
+                        if (previous >= StitchModel)
+                        {
+                            // A narrow tip may have been mistaken for a thread.
+                            int cloth = (result.ShadeAnchors[j] & 127) - 1;
+                            int thread = previous & 7;
+                            if ((cloth != a && cloth != b) || thread == a || thread == b) return;
+                        }
+                        else if (previous == 0 ? stable[j] == Unknown : SpanSquared(previous) >= length2) return;
+                        // Both faces must still be on this island, even when the
+                        // continuation itself runs parallel to a UV cut.
+                        if (j % width == 0 || j % width == width - 1 || j < width || j + width >= pixels.Length ||
+                            !SameIsland(j, j - 1, parents, islandMap) || !SameIsland(j, j + 1, parents, islandMap) ||
+                            !SameIsland(j, j - width, parents, islandMap) || !SameIsland(j, j + width, parents, islandMap)) return;
+                        // A coherent third face can also lie on the colour axis.
+                        // A mixed tip lacks that support in at least one direction.
+                        bool endpoint = stable[j] == a + 1 || stable[j] == b + 1;
+                        if (!endpoint && (parents[j - 1] == parents[j] || parents[j + 1] == parents[j]) &&
+                            (parents[j - width] == parents[j] || parents[j + width] == parents[j])) return;
+                        var offset = Rgb(pixels[j]) - colors[a];
+                        float t = Vector3.Dot(offset, axis) / length2;
+                        if (t < 0 || t > 1 || (offset - t * axis).sqrMagnitude > tolerance * tolerance) return;
+                        pairs[j] = pair;
+                        if (previous != 0 || !endpoint) pending.Enqueue((j, pair));
+                    }
+                }
+            }
+
+            float SpanSquared(byte pair) => (colors[(pair >> 3) & 7] - colors[pair & 7]).sqrMagnitude;
+
             void Check(int start, int step, int remaining)
             {
                 // Two supporting samples on each side, within the same UV island.
                 // Also tag a sharp edge: its mixed pixels may only exist at full size.
                 if (stable[start - step] != stable[start] || !SameIsland(start, start - step, parents, islandMap)) return;
-                for (int distance = 1; distance <= 4 && distance + 1 < remaining; distance++)
+                for (int distance = 1; distance <= maxDistance && distance + 1 < remaining; distance++)
                 {
                     int end = start + distance * step;
                     if (stable[end] == Unknown || !SameIsland(start, end, parents, islandMap)) return;
@@ -397,13 +460,13 @@ namespace TTTPaletteRecolor
                     int a = stable[start] - 1, b = stable[end] - 1;
                     Vector3 axis = colors[b] - colors[a];
                     float length2 = axis.sqrMagnitude;
-                    if (length2 < 0.25f * 0.25f) return;
+                    if (length2 < minSpan * minSpan) return;
                     float previous = 0;
                     for (int j = start + step; j < end; j += step)
                     {
                         Vector3 offset = Rgb(pixels[j]) - colors[a];
                         float t = Vector3.Dot(offset, axis) / length2;
-                        if (t < previous || t > 1f || (offset - axis * t).sqrMagnitude > 0.05f * 0.05f) return;
+                        if (t < previous || t > 1f || (offset - axis * t).sqrMagnitude > tolerance * tolerance) return;
                         previous = t;
                     }
 
@@ -420,8 +483,16 @@ namespace TTTPaletteRecolor
         private struct IslandShades
         {
             internal int Area;
-            internal int Runs;
+            internal int Rows;
+            internal int Columns;
+            internal int Runs => Rows + Columns;
+            internal int PaleSections;
+            internal byte StripAnchor;
             internal int Chromatic;
+            internal int Glints;
+            internal int Highlights;
+            internal int Midtones;
+            internal int Shadows;
             internal int Main;
             internal int MainSeed;
             internal int Related;
@@ -434,14 +505,23 @@ namespace TTTPaletteRecolor
             // Horizontal and vertical runs estimate how much interior is available for stitch detection.
             internal bool HasStitchInterior => Area >= 4 * StitchRadius * Runs;
 
+            // A narrow silver fitting has both shaded metal and a bright reflection.
+            // Require neutral midtones as well to exclude flat two-colour borders.
+            internal bool IsShadedTrim => StripAnchor == 0 && !HasStitchInterior && Chromatic * 5 < Area &&
+                Shadows >= Area * 0.1f && Midtones >= Area * 0.05f && Highlights < Area * 0.5f;
+            // A small eyelet can lose its brightest samples when downsampled.
+            // Require both a light rim and a substantial dark core in that case.
+            internal bool IsReflectiveTrim => IsShadedTrim && (Highlights >= Mathf.Max(4, Area * 0.01f) ||
+                (Area <= 36 && Chromatic == 0 && Glints >= 3 && Shadows >= Area * 0.2f));
+
             // A shaded panel may contain the base color only along its highlighted edge.
             // Require a real patch of that color and a nearly uniform panel in that case.
             internal bool IsFabric => Main > Area * 0.5f ||
                 (Main >= Mathf.Max(16, Area * 0.04f) && Related >= Area * 0.85f);
         }
 
-        private static IslandShades[] FindSharedShades(Analysis result, Vector3[] lab, int[] parents, int[] islandMap,
-            int width, Vector3[] tones, IReadOnlyList<(int Left, int Right)> seams, IReadOnlyList<int> drawGroups)
+        private static IslandShades[] FindSharedShades(Analysis result, Color32[] pixels, Vector3[] lab, int[] parents,
+            int[] islandMap, int width, Vector3[] tones, IReadOnlyList<(int Left, int Right)> seams, IReadOnlyList<int> drawGroups)
         {
             int islandCount = 0;
             foreach (int island in islandMap)
@@ -451,6 +531,10 @@ namespace TTTPaletteRecolor
             for (int label = 1; label < tones.Length; label++)
                 if (result.Shares[label] > result.Shares[main]) main = label;
             bool neutralBase = PaletteColors.IsNeutral(tones[main]);
+            int white = -1;
+            for (int i = 0; i < tones.Length; i++)
+                if (PaletteColors.IsNeutral(tones[i]) && tones[i].x >= 0.9f && (white < 0 || tones[i].x > tones[white].x))
+                    white = i;
             var counts = new int[islands.Length, tones.Length];
             for (int i = 0; i < islandMap.Length; i++)
             {
@@ -458,10 +542,26 @@ namespace TTTPaletteRecolor
                 if (island < 0 || parents[i] == Outside) continue;
                 ref var info = ref islands[island];
                 info.Area++;
-                if (i % width == 0 || !SameIsland(i, i - 1, parents, islandMap)) info.Runs++;
-                if (i < width || !SameIsland(i, i - width, parents, islandMap)) info.Runs++;
+                int x = i % width;
+                if (x == 0 || !SameIsland(i, i - 1, parents, islandMap))
+                {
+                    info.Rows++;
+                    if (white >= 0 && x > 0 && PaleSection(i, 1, i - x + width)) info.PaleSections++;
+                }
+                if (i < width || !SameIsland(i, i - width, parents, islandMap))
+                {
+                    info.Columns++;
+                    if (white >= 0 && i >= width && PaleSection(i, width, lab.Length)) info.PaleSections++;
+                }
                 if (lab[i].y * lab[i].y + lab[i].z * lab[i].z >= MinimumShadeChroma * MinimumShadeChroma)
                     info.Chromatic++;
+                else if (PaletteColors.IsNeutralLab(lab[i]))
+                {
+                    if (lab[i].x >= 0.8f) info.Glints++;
+                    if (lab[i].x >= 0.9f) info.Highlights++;
+                    else if (lab[i].x < 0.6f) info.Shadows++;
+                    else info.Midtones++;
+                }
                 int label = result.Labels[i];
                 if (label == main)
                 {
@@ -476,41 +576,382 @@ namespace TTTPaletteRecolor
                 }
                 if (neutralBase && FabricWeight(lab[i], tones[main]) >= 0.9f) info.Related++;
             }
+            // A few texels of dark UV padding can look like a reflective fitting.
+            // A strap instead has a continuous light core along its long axis.
+            if (white >= 0)
+            {
+                for (int i = 0; i < islands.Length; i++)
+                {
+                    ref var info = ref islands[i];
+                    int length = Math.Max(info.Rows, info.Columns);
+                    if (length >= 6 * Math.Min(info.Rows, info.Columns) && length >= 24 &&
+                        info.PaleSections * 4 >= 3 * length && info.Chromatic * 50 <= info.Area)
+                        info.StripAnchor = (byte)(white + 1);
+                }
+            }
             if (neutralBase)
             {
                 if (seams != null && seams.Count > 0)
                     FindFabricContinuations(result, lab, islandMap, islands, tones, main, seams);
                 FindFabricShadeAnchors(result, lab, parents, islandMap, islands, width, tones, main);
             }
-            if (seams != null && seams.Count > 0)
-                FindChromaticSeams(result, lab, parents, islandMap, islands, tones, seams, counts);
+            if ((seams != null && seams.Count > 0) || Array.Exists(islands, panel => panel.IsReflectiveTrim || panel.StripAnchor != 0))
+                FindSeamShadesAndTrim(result, lab, width, parents, islandMap, islands, tones, white,
+                    seams ?? Array.Empty<(int, int)>(), counts);
             if (neutralBase)
             {
                 FindSmallPartShades(result, lab, parents, islandMap, islands, width, main);
                 if (drawGroups != null && drawGroups.Count >= islandCount && result.ShadeWeights != null)
                     FindLiningShades(result, lab, islandMap, islands, drawGroups, tones, main);
             }
-            result.Patterns = PalettePatterns.Analyze(lab, width, islandMap, islandCount, seams,
-                PaletteColors.ToLab(result.Sources[main].Color));
+            var fabric = PaletteColors.ToLab(result.Sources[main].Color);
+            result.Patterns = PalettePatterns.Analyze(lab, width, islandMap, islandCount, seams, fabric, tones);
+            if (neutralBase && result.ShadeWeights != null)
+                FindCastShadows(result, lab, width, parents, islandMap, islands, fabric, main, seams);
+            if (!neutralBase && tones.Length >= 3 && drawGroups != null && drawGroups.Count >= islandCount)
+                FindRepeatedShades(result, lab, width, parents, islandMap, islands, main, drawGroups, seams);
             return islands;
+
+            bool PaleSection(int start, int step, int limit)
+            {
+                // Look for a light interior and at least one darkened edge in a
+                // narrow cross section. Both sides must border unused dark texels.
+                if (!DarkPadding(start - step)) return false;
+                bool lightCore = false;
+                int end = start + step;
+                for (int n = 1; n <= 6 && end < limit; n++, end += step)
+                {
+                    if (islandMap[end] != islandMap[start])
+                        return lightCore && DarkPadding(end) && Mathf.Min(lab[start].x, lab[end - step].x) < 0.8f;
+                    if (parents[end] == Outside) return false;
+                    if (n >= 2 && lab[end - step].x >= 0.9f && PaletteColors.IsNeutralLab(lab[end - step]))
+                        lightCore = true;
+                }
+                return false;
+            }
+
+            bool DarkPadding(int i) => islandMap[i] < 0 && pixels[i].r < 128 && pixels[i].g < 128 && pixels[i].b < 128;
         }
 
-        // A fabric can lose enough chroma in shadow to acquire a separate neutral
-        // swatch. Follow the texture across that split, keeping the original labels
+        // A light dye can shift hue through a midtone into a warm shadow.
+        // Require the same three-swatch ramp on multiple islands of one draw.
+        // Other meshes can use the same texture and swatches for separate inks.
+        private static void FindRepeatedShades(Analysis result, Vector3[] lab, int width, int[] parents,
+            int[] islandMap, IslandShades[] islands, int main, IReadOnlyList<int> groups,
+            IReadOnlyList<(int Left, int Right)> seams)
+        {
+            var colors = new Vector3[Math.Min(result.Sources.Length, PaletteColors.MaxColors)];
+            for (int i = 0; i < colors.Length; i++) colors[i] = PaletteColors.ToLab(result.Sources[i].Color);
+            var ramps = new byte[colors.Length];
+            for (int dark = 0; dark < colors.Length; dark++)
+            {
+                var axis = colors[dark] - colors[main];
+                if (-axis.x < CloseMatch || axis.y * axis.y + axis.z * axis.z > CloseMatch * CloseMatch ||
+                    PaletteColors.IsNeutralLab(colors[dark])) continue;
+                for (int mid = 0; mid < colors.Length; mid++)
+                {
+                    var delta = colors[mid] - colors[main];
+                    if (-delta.x < WideEdge || delta.x - axis.x < WideEdge || PaletteColors.IsNeutralLab(colors[mid])) continue;
+                    if ((delta - axis * (delta.x / axis.x)).sqrMagnitude <= Edge * Edge)
+                        ramps[mid] |= (byte)(1 << dark);
+                }
+            }
+            if (!Array.Exists(ramps, mask => mask != 0)) return;
+
+            var contacts = new byte[islands.Length, colors.Length];
+            var samples = new Dictionary<(int Island, int Mid, int Dark), int>();
+            for (int i = 0; i < lab.Length; i++)
+            {
+                int id = islandMap[i];
+                if (id < 0 || groups[id] < 0 || result.Labels[i] == Unknown) continue;
+                int x = i % width;
+                if (x + 1 < width) Check(i, 1, x > 0, x + 2 < width);
+                if (i + width < lab.Length) Check(i, width, i >= width, i + 2 * width < lab.Length);
+            }
+            var support = new Dictionary<(int Group, int Mid, int Dark), int>();
+            foreach (var (key, count) in samples)
+            {
+                var panel = islands[key.Island];
+                if (count < MinimumGradientSamples || panel.Main <= panel.Area / 2) continue;
+                var ramp = (groups[key.Island], key.Mid, key.Dark);
+                support.TryGetValue(ramp, out int votes);
+                support[ramp] = votes + 1;
+            }
+            var tints = new byte[islands.Length];
+            foreach (var (ramp, count) in support)
+            {
+                if (count < MinimumGradientSamples) continue;
+                int mask = (1 << main) | (1 << ramp.Mid) | (1 << ramp.Dark);
+                for (int id = 0; id < islands.Length; id++)
+                {
+                    if (groups[id] != ramp.Group) continue;
+                    if (((contacts[id, main] | contacts[id, ramp.Mid]) & mask) != 0)
+                        tints[id] |= (byte)mask;
+                }
+            }
+            if (!Array.Exists(tints, mask => mask != 0)) return;
+
+            // A strand's reverse can contain only one of the darker shades.
+            // Require multiple samples along a direct seam. Never chain links.
+            var linked = (byte[])tints.Clone();
+            if (seams != null)
+            {
+                var matches = new Dictionary<(int, int), int>();
+                foreach (var (left, right) in seams)
+                {
+                    int a = islandMap[left], b = islandMap[right];
+                    if (a < 0 || b < 0 || groups[a] != groups[b] || tints[a] == tints[b]) continue;
+                    var delta = lab[left] - lab[right];
+                    if (delta.y * delta.y + delta.z * delta.z > CloseMatch * CloseMatch) continue;
+                    var pair = a < b ? (a, b) : (b, a);
+                    matches.TryGetValue(pair, out int count);
+                    matches[pair] = count + 1;
+                    if (count + 1 != MinimumGradientSamples) continue;
+                    linked[a] |= tints[b];
+                    linked[b] |= tints[a];
+                }
+            }
+            result.ShadeAnchors ??= new byte[lab.Length];
+            for (int i = 0; i < lab.Length; i++)
+            {
+                int id = islandMap[i], label = result.Labels[i];
+                if (id < 0 || linked[id] == 0 ||
+                    result.ShadeAnchors[i] != 0 || (result.Patterns?.ModelAt(i) ?? 0) != 0) continue;
+                if (label == Unknown)
+                {
+                    // A whole thin face may lie halfway between two shades.
+                    // Resolve that tie only if every candidate belongs to the ramp.
+                    if (result.Ties == null || result.Ties[i].Others == 0) continue;
+                    var tie = result.Ties[i];
+                    int mask = 1 << tie.Closest;
+                    for (int k = 0; k < colors.Length; k++)
+                        if (k != tie.Closest && (tie.Others & OtherColorBit(tie.Closest, k)) != 0)
+                            mask |= 1 << k;
+                    if ((linked[id] & mask) != mask) continue;
+                    result.Labels[i] = tie.Closest;
+                    result.Strength[i] = byte.MaxValue;
+                }
+                else if ((linked[id] & (1 << label)) == 0) continue;
+                result.ShadeAnchors[i] = (byte)(SharedShade | (main + 1));
+            }
+
+            void Check(int i, int step, bool before, bool after)
+            {
+                int j = i + step;
+                int a = result.Labels[i], b = result.Labels[j];
+                if (a == b || b == Unknown || !SameIsland(i, j, parents, islandMap) ||
+                    Mathf.Abs(lab[i].x - lab[j].x) < GentleStep || (lab[i] - lab[j]).sqrMagnitude > CloseMatch * CloseMatch) return;
+                int id = islandMap[i];
+                contacts[id, a] |= (byte)(1 << b);
+                contacts[id, b] |= (byte)(1 << a);
+                if (a == main && after) CountRamp(i, j, j + step);
+                if (b == main && before) CountRamp(j, i, i - step);
+            }
+
+            void CountRamp(int light, int mid, int dark)
+            {
+                int label = result.Labels[dark];
+                if (label == Unknown || (ramps[result.Labels[mid]] & (1 << label)) == 0 ||
+                    !SameIsland(mid, dark, parents, islandMap) || lab[light].x <= lab[mid].x ||
+                    lab[mid].x - lab[dark].x < GentleStep || (lab[mid] - lab[dark]).sqrMagnitude > CloseMatch * CloseMatch) return;
+                var key = (islandMap[mid], (int)result.Labels[mid], label);
+                samples.TryGetValue(key, out int count);
+                samples[key] = count + 1;
+            }
+        }
+
+        // On light neutral cloth, a painted shadow can gain enough colour to match
+        // another swatch. Fit its change in a,b per unit of lost lightness on a
+        // resolved ramp, then follow that cast only on the connected fabric.
+        private static void FindCastShadows(Analysis result, Vector3[] lab, int width, int[] parents,
+            int[] islandMap, IslandShades[] islands, Vector3 fabric, int main,
+            IReadOnlyList<(int Left, int Right)> seams)
+        {
+            const int steps = 4;
+            const float minDepth = 0.25f;
+            const float minDrop = 0.1f;
+            const float maxCast = 0.25f;
+            byte anchor = (byte)(SharedShade | (main + 1));
+            var pending = new Queue<int>();
+            for (int seed = 0; seed < lab.Length; seed++)
+            {
+                int id = islandMap[seed];
+                if (id < 0 || parents[seed] == Outside || result.ShadeAnchors[seed] != 0) continue;
+                ref var panel = ref islands[id];
+                if (!panel.HasStitchInterior || panel.Main <= panel.Area / 2 || panel.HasMixedSeam) continue;
+                Trace(seed, false);
+            }
+
+            // The reverse of a folded panel may be almost entirely in shadow.
+            // Require both lit cloth and a verified cast to match across the
+            // same mesh seam before following that cast onto the other face.
+            if (seams == null || seams.Count == 0) return;
+            var votes = new Dictionary<(int Body, int Piece), (int Total, int Matches, int Lit, int Dark, int Seed)>();
+            var linings = new Dictionary<(int Body, int Piece), (int Total, int Matches, int Lightest, int Darkest)>();
+            foreach (var (left, right) in seams)
+            {
+                int a = islandMap[left], b = islandMap[right];
+                if (a < 0 || b < 0 || a == b || parents[left] == Outside || parents[right] == Outside) continue;
+                bool leftBody = islands[a].Main > islands[a].Area / 2;
+                if (leftBody == (islands[b].Main > islands[b].Area / 2)) continue;
+                int body = leftBody ? left : right, piece = leftBody ? right : left;
+                ref var panel = ref islands[islandMap[piece]];
+                if (!panel.HasStitchInterior || panel.HasMixedSeam) continue;
+                var key = (islandMap[body], islandMap[piece]);
+                if (panel.Main == 0)
+                {
+                    // The underside can be darker everywhere. Project the cast of
+                    // a verified shadow onto its neighbour at the new lightness.
+                    var outer = lab[body] - fabric;
+                    if (result.ShadeAnchors[body] != anchor || result.ShadeWeights[body] != 0 || -outer.x < minDrop)
+                        continue;
+                    linings.TryGetValue(key, out var lining);
+                    lining.Total++;
+                    var inner = lab[piece] - fabric;
+                    var error = inner - outer * (inner.x / outer.x);
+                    if (-inner.x >= minDepth && outer.x - inner.x > CloseMatch &&
+                        error.sqrMagnitude <= Edge * Edge && result.ShadeAnchors[piece] == 0)
+                    {
+                        if (lining.Matches == 0 || lab[piece].x > lab[lining.Lightest].x) lining.Lightest = piece;
+                        if (lining.Matches == 0 || lab[piece].x < lab[lining.Darkest].x) lining.Darkest = piece;
+                        lining.Matches++;
+                    }
+                    linings[key] = lining;
+                    continue;
+                }
+                if (panel.Main < steps) continue;
+                votes.TryGetValue(key, out var vote);
+                vote.Total++;
+                if (result.ShadeAnchors[body] == anchor &&
+                    EdgeDifference(lab[body], lab[piece]).sqrMagnitude <= WideEdge * WideEdge)
+                {
+                    vote.Matches++;
+                    if (result.ShadeWeights[body] == 127 && result.Labels[body] == main && result.Labels[piece] == main)
+                        vote.Lit++;
+                    else if (result.ShadeWeights[body] == 0 && fabric.x - lab[body].x >= minDepth &&
+                        fabric.x - lab[piece].x >= minDepth && result.ShadeAnchors[piece] == 0)
+                    {
+                        if (vote.Dark == 0 || lab[piece].x < lab[vote.Seed].x) vote.Seed = piece;
+                        vote.Dark++;
+                    }
+                }
+                votes[key] = vote;
+            }
+            foreach (var vote in votes.Values)
+                if (vote.Lit >= steps && vote.Dark >= steps && vote.Matches * 4 >= vote.Total * 3)
+                    Trace(vote.Seed, true);
+            // A flat strip of matching dark ink is not evidence of a lining.
+            foreach (var lining in linings.Values)
+                if (lining.Matches >= steps && lining.Matches * 4 >= lining.Total * 3 &&
+                    lab[lining.Lightest].x - lab[lining.Darkest].x > CloseMatch)
+                    Trace(lining.Darkest, true);
+
+            void Trace(int seed, bool acrossSeam)
+            {
+                var change = lab[seed] - fabric;
+                float depth = -change.x;
+                if (depth < minDepth || PaletteColors.IsNeutralLab(lab[seed])) return;
+                var cast = new Vector2(change.y, change.z) / depth;
+                float castStrength2 = cast.sqrMagnitude;
+                if (castStrength2 > maxCast * maxCast) return;
+                int column = seed % width;
+                if (!acrossSeam && !Ramp(-1, column) && !Ramp(1, width - 1 - column) &&
+                    !Ramp(-width, seed / width) && !Ramp(width, (lab.Length - 1 - seed) / width))
+                    return;
+
+                var panel = islands[islandMap[seed]];
+                bool lining = acrossSeam && panel.Main == 0;
+                float requiredDrop = acrossSeam && !lining ? -WideEdge : minDrop;
+                Visit(seed, seed);
+                while (pending.Count > 0)
+                {
+                    int i = pending.Dequeue();
+                    int x = i % width;
+                    if (x > 0) Visit(i, i - 1);
+                    if (x + 1 < width) Visit(i, i + 1);
+                    if (i >= width) Visit(i, i - width);
+                    if (i + width < lab.Length) Visit(i, i + width);
+                }
+
+                bool Fits(int i)
+                {
+                    var delta = lab[i] - fabric;
+                    var error = new Vector2(delta.y, delta.z) + cast * delta.x;
+                    // The cast can flatten in deep folds. Allow a third of the
+                    // expected chroma change, with a noise floor near the lit side.
+                    float tolerance2 = Mathf.Max(Edge * Edge, castStrength2 * delta.x * delta.x / 9f);
+                    return error.sqrMagnitude <= tolerance2 && (result.Patterns?.ModelAt(i) ?? 0) == 0;
+                }
+
+                bool Ramp(int step, int available)
+                {
+                    if (available < steps) return false;
+                    int i = seed;
+                    for (int n = 0; n < steps; n++)
+                    {
+                        int next = i + step;
+                        float rise = lab[next].x - lab[i].x;
+                        if (rise < Edge || rise > MaxShadowStep || !SameIsland(seed, next, parents, islandMap) || !Fits(next))
+                            return false;
+                        i = next;
+                    }
+                    // A nearby shadow may already have replaced the stored weight.
+                    return result.ShadeAnchors[i] == anchor && PaletteColors.IsNeutralLab(lab[i]) &&
+                           FabricWeight(lab[i], fabric) >= 0.9f;
+                }
+
+                void Visit(int from, int i)
+                {
+                    // A shared anchor without a weight is a continuous shade. Keep
+                    // the local label so explicit colours and keep-original still win.
+                    int existing = result.ShadeAnchors[i];
+                    if (existing == anchor && result.ShadeWeights[i] == 0) return;
+                    // An unassigned highlight on a lining may already have a
+                    // provisional tint from the local dominant swatch.
+                    bool highlight = lining && result.Labels[i] == Unknown && existing == (SharedShade | (panel.Dominant + 1));
+                    if (existing != 0 && existing != anchor && !(acrossSeam && existing == main + 1) && !highlight) return;
+                    if (!SameIsland(from, i, parents, islandMap) || fabric.x - lab[i].x < requiredDrop ||
+                        Mathf.Abs(lab[i].x - lab[from].x) > MaxShadowStep || !Fits(i)) return;
+                    result.ShadeAnchors[i] = anchor;
+                    result.ShadeWeights[i] = 0;
+                    pending.Enqueue(i);
+                }
+            }
+        }
+
+        // A shadow can acquire a neutral swatch or a darker swatch of the same
+        // hue. Follow the texture across that split, keeping the original labels
         // so that an explicit colour or keep-original choice still takes priority.
         private static void FindFabricGradients(Analysis result, Vector3[] lab, int width, int[] parents,
             int[] islandMap, IslandShades[] islands, byte[] edges, Vector3[] tones,
             IReadOnlyList<(int Left, int Right)> seams)
         {
+            // Only borrow a chromatic swatch on a panel dominated by one dye.
+            // A second major colour or a thin strip may be deliberate trim.
+            var folds = new byte[islands.Length];
+            for (int id = 0; id < islands.Length; id++)
+            {
+                ref var info = ref islands[id];
+                if (!info.HasStitchInterior || info.DominantArea < info.Area * 0.85f) continue;
+                var dye = tones[info.Dominant];
+                for (int label = 0; label < tones.Length; label++)
+                {
+                    var shade = tones[label];
+                    if (!PaletteColors.IsNeutral(shade) && shade.x < dye.x - CloseMatch &&
+                        shade.y <= dye.y + WideEdge && HueDistance(dye, shade) <= ShadeHueRange)
+                        folds[id] |= (byte)(1 << label);
+                }
+            }
+
             var pending = new List<int>();
             for (int seed = 0; seed < lab.Length; seed++)
             {
                 int island = islandMap[seed];
-                if (island < 0 || parents[seed] == Outside || (edges[seed] & (Neutral | FabricVisited)) != 0) continue;
+                if (island < 0 || parents[seed] == Outside || (edges[seed] & FabricVisited) != 0) continue;
                 ref var panel = ref islands[island];
                 int anchor = panel.Dominant;
                 if (panel.DominantArea < panel.Area * 0.4f || PaletteColors.IsNeutral(tones[anchor]) ||
-                    !CrossesGradient(seed)) continue;
+                    GradientSamples(seed) == 0) continue;
 
                 var fabric = PaletteColors.ToLab(result.Sources[anchor].Color);
                 var axis = new Vector2(fabric.y, fabric.z) / tones[anchor].y;
@@ -522,8 +963,8 @@ namespace TTTPaletteRecolor
                 {
                     int i = pending[j];
                     if (result.Labels[i] == anchor) matches++;
-                    else if ((edges[i] & Neutral) != 0) hasShade = true;
-                    if (samples < MinimumGradientSamples && (edges[i] & Neutral) == 0 && CrossesGradient(i)) samples++;
+                    else if ((edges[i] & Neutral) != 0 || IsFold(i)) hasShade = true;
+                    if (samples < MinimumGradientSamples) samples += GradientSamples(i);
                     int x = i % width;
                     if (x > 0) Visit(i, i - 1);
                     if (x + 1 < width) Visit(i, i + 1);
@@ -542,10 +983,13 @@ namespace TTTPaletteRecolor
                         (result.ShadeAnchors?[i] ?? 0) != 0 ||
                         (result.Patterns?.ModelAt(i) ?? 0) != 0) return;
                     int label = result.Labels[i];
-                    if (label != Unknown && label != anchor && !PaletteColors.IsNeutral(tones[label])) return;
+                    bool fold = IsFold(i);
+                    if (label != Unknown && label != anchor && !PaletteColors.IsNeutral(tones[label]) && !fold) return;
                     var p = lab[i];
                     var change = EdgeDifference(lab[from], p);
-                    if (p.x > fabric.x + WideEdge || change.sqrMagnitude > WideEdge * WideEdge) return;
+                    if (p.x > fabric.x + WideEdge) return;
+                    if (change.sqrMagnitude > WideEdge * WideEdge &&
+                        (!fold || (lab[from] - p).sqrMagnitude > CloseMatch * CloseMatch)) return;
                     // Check hue against the fabric as well as the previous texel.
                     // A shadow can reach gray gradually, but a sudden loss of
                     // chroma at a near-neutral stitch stops the search.
@@ -559,15 +1003,72 @@ namespace TTTPaletteRecolor
                 }
             }
 
-            if (Array.Exists(islands, panel => panel.HasGradient))
-                FillFabricGaps(result, lab, width, parents, islandMap, islands, tones, seams);
+            if (!Array.Exists(islands, panel => panel.HasGradient)) return;
+            FillFabricGaps(result, lab, width, parents, islandMap, islands, tones, seams);
+            if (!Array.Exists(folds, mask => mask != 0)) return;
 
-            bool CrossesGradient(int i)
+            // In a narrow contact shadow only the tips may have a resolved
+            // transition. Continue inside that dark swatch, never into another
+            // dye, a stitch or a disconnected strip of the same ink.
+            pending.Clear();
+            for (int i = 0; i < lab.Length; i++)
             {
+                int id = islandMap[i];
+                if (id >= 0 && islands[id].HasGradient && IsFold(i) &&
+                    result.ShadeAnchors[i] == (SharedShade | (islands[id].Dominant + 1)) &&
+                    (result.ShadeWeights?[i] ?? 0) == 0 && (result.EdgePairs?[i] ?? 0) == 0)
+                    pending.Add(i);
+            }
+            for (int j = 0; j < pending.Count; j++)
+            {
+                int i = pending[j];
+                int x = i % width;
+                if (x > 0) Extend(i, i - 1);
+                if (x + 1 < width) Extend(i, i + 1);
+                if (i >= width) Extend(i, i - width);
+                if (i + width < lab.Length) Extend(i, i + width);
+            }
+
+            void Extend(int from, int i)
+            {
+                if (result.Labels[i] != result.Labels[from] || result.ShadeAnchors[i] != 0 ||
+                    !SameIsland(from, i, parents, islandMap) || (result.Patterns?.ModelAt(i) ?? 0) != 0) return;
+                var change = lab[i] - lab[from];
+                if (Mathf.Abs(change.x) > MaxShadowStep || change.y * change.y + change.z * change.z > Edge * Edge) return;
+                result.ShadeAnchors[i] = result.ShadeAnchors[from];
+                pending.Add(i);
+            }
+
+            bool IsFold(int i) => result.Labels[i] != Unknown && (folds[islandMap[i]] & (1 << result.Labels[i])) != 0;
+
+            int GradientSamples(int i)
+            {
+                bool fold = IsFold(i);
+                if (!fold && (edges[i] & Neutral) != 0) return 0;
                 int x = i % width;
                 int y = i / width, height = lab.Length / width;
+                if (fold)
+                    return Math.Max(Math.Max(Rise(i, 1, width - 1 - x), Rise(i, -1, x)),
+                        Math.Max(Rise(i, width, height - 1 - y), Rise(i, -width, y)));
                 return Ramp(i, 1, x, width) || Ramp(i, -1, width - 1 - x, width) ||
-                       Ramp(i, width, y, height) || Ramp(i, -width, height - 1 - y, height);
+                       Ramp(i, width, y, height) || Ramp(i, -width, height - 1 - y, height) ? 1 : 0;
+            }
+
+            // A pleat can end at the very last UV texel. Look back into the
+            // cloth and count consecutive windows of steadily rising lightness.
+            int Rise(int i, int step, int available)
+            {
+                int anchor = islands[islandMap[i]].Dominant;
+                int samples = 0;
+                for (int n = 1; n <= Math.Min(available, 2 * MinimumGradientSamples - 1); n++)
+                {
+                    int next = i + step;
+                    if (!SameIsland(i, next, parents, islandMap) || lab[next].x - lab[i].x < GentleStep ||
+                        EdgeDifference(lab[i], lab[next]).sqrMagnitude > WideEdge * WideEdge) break;
+                    i = next;
+                    if (n >= MinimumGradientSamples && result.Labels[i] == anchor) samples++;
+                }
+                return samples;
             }
 
             bool Ramp(int i, int step, int position, int size)
@@ -664,6 +1165,7 @@ namespace TTTPaletteRecolor
                 float peak = 0f;
                 float darkestShadow = float.PositiveInfinity;
                 bool sameDye = true;
+                bool solid = true;
                 bool crossed = false;
                 for (int d = 1; d <= maxSpan && d + 1 < remaining; d++)
                 {
@@ -687,6 +1189,8 @@ namespace TTTPaletteRecolor
                         // Downsampling can leave just a faint peak between
                         // stitches. At a verified cut it must still stand out
                         // from the cloth, even when the dye matches throughout.
+                        // A flat dark stripe with two abrupt edges is trim.
+                        if (solid && peak < Mathf.Min(lab[start].x, lab[i].x) - CloseMatch) return;
                         if (threads == 0 && peak < local + CloseMatch &&
                             (!sameDye || (crossed ? peak < local + WideEdge : d > 2 * StitchRadius + 1))) return;
                         if (darkestShadow < local - CloseMatch) return;
@@ -705,6 +1209,9 @@ namespace TTTPaletteRecolor
                     }
                     var p = PaletteColors.ToLch(lab[i]);
                     peak = Mathf.Max(peak, p.x);
+                    int ink = result.Labels[i];
+                    solid &= ink != Unknown && ink == result.Labels[start + step] &&
+                        Mathf.Abs(p.x - tones[ink].x) <= SeparateColor;
                     sameDye &= result.Labels[i] == label ||
                         (p.y >= 0.4f * fabric.y && HueDistance(p, fabric) <= ShadeHueRange);
                     if (p.x > fabric.x + CloseMatch && p.y < MinimumShadeChroma)
@@ -1037,12 +1544,18 @@ namespace TTTPaletteRecolor
             Mathf.Abs(Mathf.DeltaAngle(x.z, y.z)) <= SeamHueRange &&
             Mathf.Abs(x.x - y.x) <= 0.33f && Mathf.Min(x.y, y.y) >= 0.4f * Mathf.Max(x.y, y.y);
 
-        private static void FindChromaticSeams(Analysis result, Vector3[] lab, int[] parents, int[] islandMap,
-            IslandShades[] islands, Vector3[] tones, IReadOnlyList<(int Left, int Right)> seams, int[,] counts)
+        private static void FindSeamShadesAndTrim(Analysis result, Vector3[] lab, int width, int[] parents, int[] islandMap,
+            IslandShades[] islands, Vector3[] tones, int white, IReadOnlyList<(int Left, int Right)> seams, int[,] counts)
         {
+            byte paleAlternatives = 0;
+            if (white >= 0 && result.Ties != null)
+                for (int i = 0; i < tones.Length; i++)
+                    if (i != white && IsPale(tones[i])) paleAlternatives |= OtherColorBit(white, i);
+
             // Only relax the hue tolerance for different faces joined by real mesh edges.
             // Count all samples, including neutral trim, against the required agreement.
-            var votes = new Dictionary<(int A, int B), (int Matches, int Total)>();
+            var votes = new Dictionary<(int A, int B), (int Matches, int Contrast, int TiedWhite, int Total)>();
+            var contacts = new int[islands.Length];
             foreach (var (left, right) in seams)
             {
                 int a = islandMap[left], b = islandMap[right];
@@ -1052,8 +1565,24 @@ namespace TTTPaletteRecolor
                 vote.Total++;
                 var x = PaletteColors.ToLch(lab[left]);
                 var y = PaletteColors.ToLch(lab[right]);
+                // A cut through the same white surface is not another border.
+                if (result.Labels[left] != white || result.Labels[right] != white ||
+                    !IsPale(x) || !IsPale(y))
+                {
+                    contacts[a]++;
+                    contacts[b]++;
+                }
                 if (MatchingSeamTones(x, y))
                     vote.Matches++;
+                else if (PaleAgainstDye(x, right, y) || PaleAgainstDye(y, left, x))
+                {
+                    int pale = x.y < y.y ? left : right;
+                    if (result.Strength[pale] >= 210 && result.Labels[pale] == islands[islandMap[pale]].Dominant)
+                        vote.Contrast++;
+                    else if (paleAlternatives != 0 && result.Ties[pale].Closest == white &&
+                             (result.Ties[pale].Others & paleAlternatives) != 0)
+                        vote.TiedWhite++;
+                }
                 votes[pair] = vote;
             }
 
@@ -1089,18 +1618,36 @@ namespace TTTPaletteRecolor
                 }
             }
             // Small, neutral end pieces can be misclassified as the shaded face of a strap.
-            var trim = new bool[islandCount];
+            var trim = Array.ConvertAll(islands, panel => panel.IsReflectiveTrim);
+            var border = new bool[islandCount];
+            var paleFabric = new bool[islandCount];
             foreach (var (pair, vote) in votes)
             {
                 if (vote.Total < 4) continue;
                 CheckTrim(pair.A, pair.B);
                 CheckTrim(pair.B, pair.A);
+                if (vote.Contrast >= 8)
+                {
+                    CheckBorder(pair.A, pair.B, vote.Contrast);
+                    CheckBorder(pair.B, pair.A, vote.Contrast);
+                }
+                if (vote.TiedWhite >= 8 && vote.TiedWhite * 2 > vote.Total)
+                {
+                    CheckPaleFabric(pair.A, pair.B);
+                    CheckPaleFabric(pair.B, pair.A);
+                }
             }
             for (int i = 0; i < islandMap.Length; i++)
             {
                 int island = islandMap[i];
                 if (island < 0 || parents[i] == Outside) continue;
-                if (trim[island]) result.SetSharedShade(i, PreserveTrim, 1f);
+                if (islands[island].StripAnchor != 0)
+                    result.SetSharedShade(i, islands[island].StripAnchor - 1, 1f);
+                else if (trim[island]) result.SetSharedShade(i, PreserveTrim, 1f);
+                else if (paleFabric[island] && lab[i].y * lab[i].y + lab[i].z * lab[i].z < 0.04f * 0.04f)
+                    result.SetSharedShade(i, white, 1f);
+                else if (border[island] && NearEdge(i, island))
+                    result.SetSharedShade(i, islands[island].Dominant, 1f);
                 if (groups[island] == -1) continue;
                 int anchor = anchors[RootOf(groups, island)];
                 if (anchor < 0) continue;
@@ -1111,8 +1658,60 @@ namespace TTTPaletteRecolor
                 result.SetSharedShade(i, anchor, weight);
             }
 
+            static bool IsPale(Vector3 tone) => tone.x >= 0.9f && PaletteColors.IsNeutral(tone);
+
+            bool PaleAgainstDye(Vector3 x, int dye, Vector3 y) =>
+                IsPale(x) && y.y >= MinimumShadeChroma &&
+                result.Strength[dye] >= 210 && result.Labels[dye] != Unknown &&
+                !PaletteColors.IsNeutral(tones[result.Labels[dye]]);
+
+            // A pale panel between white and a nearby shadow swatch can have almost
+            // no tint except for isolated accents in its folds. Require a consistent
+            // white side along a real dyed seam and enough neutral cloth behind it.
+            void CheckPaleFabric(int face, int dye)
+            {
+                ref var panel = ref islands[face];
+                if (islands[dye].Chromatic > islands[dye].Area / 2 && panel.HasStitchInterior &&
+                    panel.Highlights >= panel.Area * 0.6f && panel.Chromatic <= panel.Area * 0.02f &&
+                    counts[face, white] >= panel.Area * 0.2f)
+                    paleFabric[face] = true;
+            }
+
+            // The seam samples lie inside each panel. If almost the entire seam
+            // separates pale cloth from a dye, keep each side's own tint through
+            // the shaded edge instead of assigning intermediate texels a third colour.
+            void CheckBorder(int face, int stripe, int contrast)
+            {
+                ref var panel = ref islands[face];
+                var tone = tones[panel.Dominant];
+                if (contrast < 0.9f * contacts[face] || !PaletteColors.IsNeutral(tone) || tone.x < 0.9f ||
+                    panel.DominantArea <= panel.Area / 2 ||
+                    panel.Highlights < 0.75f * panel.Area || panel.Chromatic > panel.Area * 0.02f ||
+                    panel.Shadows != 0) return;
+                border[face] = true;
+                ref var band = ref islands[stripe];
+                if (!band.HasStitchInterior && band.Chromatic > band.Area * 0.8f &&
+                    band.DominantArea > band.Area * 0.85f && !PaletteColors.IsNeutral(tones[band.Dominant]))
+                    border[stripe] = true;
+            }
+
+            bool NearEdge(int i, int id)
+            {
+                // Leave independent marks in the interior alone.
+                int x = i % width;
+                for (int d = 1; d <= BorderRadius; d++)
+                    if (x < d || x + d >= width || i < d * width || i + d * width >= lab.Length ||
+                        islandMap[i - d] != id || islandMap[i + d] != id ||
+                        islandMap[i - d * width] != id || islandMap[i + d * width] != id) return true;
+                return false;
+            }
+
             void CheckTrim(int end, int face)
             {
+                // The side of a buckle can lack a highlight. Follow only a direct
+                // mesh seam from the reflective face, never a chain of trim.
+                if (islands[face].IsReflectiveTrim && islands[end].IsShadedTrim)
+                    trim[end] = true;
                 int group = RootOf(groups, face);
                 if (anchors[group] >= 0 && islands[end].Chromatic * 5 < islands[end].Area &&
                     islands[end].Area * 5 < totals[group])

@@ -35,6 +35,7 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
             float4 _PatternDark[64];
             float4 _PatternBase;
             float4 _PatternPair; // xyz: pair colour, w: first model reserved for insets
+            int _FirstPlaid;
             int _ColorCount;
             float _Lightness;
             float _PadUvEdges;
@@ -148,6 +149,36 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                     residual = lerp(residual, rotated * scale, smoothstep(0.015, 0.055, sqrt(sourceChroma2)));
                 }
                 return float3(lightness, (targetTone + residual) * outputScale);
+            }
+
+            float3 PlaidInk(float3 lab, int ink, int ground)
+            {
+                float4 source = _SourceLabs[ink];
+                if (source.w <= 0) return lab;
+                float3 target = _TargetLabs[ink].xyz;
+                if (source.w == 1 && ink != ground)
+                {
+                    // Automatic swatches may be brighter than the ground. Apply the
+                    // ground's lightness change to keep the crossing darker than either stripe.
+                    float level = source.x;
+                    if (_SourceLabs[ground].w == 1)
+                        level *= _TargetLabs[ground].x / max(_SourceLabs[ground].x, 0.001);
+                    target.yz *= ChromaScale(level) / ChromaScale(target.x);
+                    target.x = level;
+                }
+                return Transfer(lab, source.xyz, target);
+            }
+
+            float3 Plaid(float3 lab, int panel)
+            {
+                // These four stops are ordered by lightness, from intersection to ground.
+                // Resolve them on the input texel so a coarse mask cannot cut into a stripe.
+                float4 levels = _PatternLight[panel];
+                int4 inks = (int4)_PatternDark[panel];
+                int i = lab.x < levels.y ? 0 : (lab.x < levels.z ? 1 : 2);
+                float t = (lab.x - levels[i]) / max(0.001, levels[i + 1] - levels[i]);
+                return lerp(PlaidInk(lab, inks[i], inks.w), PlaidInk(lab, inks[i + 1], inks.w),
+                    smoothstep(0.15, 0.85, t));
             }
 
             struct RegionBlend
@@ -280,6 +311,17 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                 blend.shadeDelta += correction * shadeWeight;
             }
 
+            float SwatchDistance2(float3 d, float shadow)
+            {
+                d -= shadow * ((d.r + d.g + d.b) / 3);
+                return dot(d, d);
+            }
+
+            float SampleDistance2(float2 uv, float3 source, float shadow)
+            {
+                return SwatchDistance2(tex2Dlod(_MainTex, float4(uv, 0, 0)).rgb - source, shadow);
+            }
+
             float4 RecolorTexel(float2 uv, float4 original)
             {
                 float3 lab = ToLab(original.rgb);
@@ -310,11 +352,62 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                         {
                             float3 axis = _EdgeSources[right].rgb - _EdgeSources[left].rgb;
                             float3 offset = original.rgb - _EdgeSources[left].rgb;
-                            float t = saturate(dot(offset, axis) / max(dot(axis, axis), 1e-7));
+                            float span2 = dot(axis, axis);
+                            float t = saturate(dot(offset, axis) / max(span2, 1e-7));
                             float3 residual = offset - t * axis;
                             if (dot(residual, residual) <= 0.05 * 0.05)
-                                return float4(saturate(original.rgb + lerp(_EdgeDeltas[left].rgb, _EdgeDeltas[right].rgb, t)), original.a);
+                            {
+                                // With nearby inks, an ordinary fabric shadow can project
+                                // halfway along the RGB segment. Measure the dye separately
+                                // from the shared change in brightness when it is distinct.
+                                float shadow = 0;
+                                float3 dye = axis - (axis.r + axis.g + axis.b) / 3;
+                                float dye2 = dot(dye, dye);
+                                bool nearbyDyes = span2 < 0.5 * 0.5 && dye2 > 0.05 * 0.05;
+                                if (nearbyDyes)
+                                {
+                                    float dyeMix = saturate(dot(offset, dye) / dye2);
+                                    float3 shade = offset - dyeMix * axis;
+                                    // Require darkening in all channels. A highlight or
+                                    // an unrelated hue is not evidence of a cast shadow.
+                                    shadow = smoothstep(0, 0.01, -max(shade.r, max(shade.g, shade.b)));
+                                    t = lerp(t, dyeMix, shadow);
+                                }
+                                float3 mixed = original.rgb + lerp(_EdgeDeltas[left].rgb, _EdgeDeltas[right].rgb, t);
+                                // A solid face may be a slightly different shade from its
+                                // swatch. Keep its normal transfer right up to the edge.
+                                float margin = 0.12 * min(1, sqrt(span2));
+                                int side = t < 0.5 ? left : right;
+                                float3 source = _EdgeSources[side].rgb;
+                                float d2 = SwatchDistance2(original.rgb - source, shadow);
+                                // On a shaded face use dye coverage, not distance to the
+                                // lit swatch. Leave highlights on the ordinary edge blend.
+                                float shadedFace = nearbyDyes ? smoothstep(0, 0.01, _SourceLabs[side].x - lab.x) : 0;
+                                float face = 1 - lerp(smoothstep(margin, 2 * margin, sqrt(d2)),
+                                                      smoothstep(0.2, 0.4, min(t, 1 - t)), shadedFace);
+                                if (d2 > 1e-7 && face > 0)
+                                {
+                                    // If the actual swatch is visible next to this pixel,
+                                    // even a weak mixture must use the two-colour blend.
+                                    float2 dx = float2(_Regions_TexelSize.x, 0);
+                                    float2 dy = float2(0, _Regions_TexelSize.y);
+                                    float nearest = min(min(SampleDistance2(uv - dx, source, shadow), SampleDistance2(uv + dx, source, shadow)),
+                                                        min(SampleDistance2(uv - dy, source, shadow), SampleDistance2(uv + dy, source, shadow)));
+                                    float support = saturate(nearest / d2);
+                                    face *= lerp(support, smoothstep(0, 0.6, support), shadedFace);
+                                    float3 solid = _SourceLabs[side].w > 0
+                                        ? ToSrgb(Transfer(lab, _SourceLabs[side].xyz, _TargetLabs[side].xyz)) : original.rgb;
+                                    mixed = lerp(mixed, solid, face);
+                                }
+                                return float4(saturate(mixed), original.a);
+                            }
                         }
+                    }
+                    else if (model >= _FirstPlaid)
+                    {
+                        bool explicitDetail = (mode < 0 || mode > 1) && all((int4)_PatternDark[model - 1] != label);
+                        if (!explicitDetail && dot(lab.yz, lab.yz) < 0.05 * 0.05)
+                            return float4(ToSrgb(Plaid(lab, model - 1)), original.a);
                     }
                     else if (_PatternBase.w > 0 && mode >= 0 && mode <= 1)
                     {
@@ -328,6 +421,16 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                         float2 projected = lab.yz - a.yz - slope * (lab.x - a.x);
                         float position = saturate(dot(projected, axis) / max(dot(axis, axis), 1e-7));
                         float2 error = projected - position * axis;
+                        const float tolerance = 0.012;
+                        // On a fold the dark ink can gain more chroma than the shared
+                        // slope predicts. Discount only that gain, bounded by the drop
+                        // in lightness. Keep hue deviations and the stripe mix intact.
+                        if (panel < _PatternPair.w && position >= 1 && lab.x < b.x)
+                        {
+                            float2 dye = b.yz / max(length(b.yz), tolerance);
+                            float gain = min(tolerance, 0.2 * (b.x - lab.x));
+                            error -= dye * clamp(dot(error, dye), 0, gain);
+                        }
                         float error2 = dot(error, error);
                         // An inset outline may be darker than both inks but keep its
                         // original chroma. Accept that edge without extrapolating the shadow.
@@ -337,7 +440,7 @@ Shader "Hidden/TTTPaletteRecolor/Recolor"
                             error2 = min(error2, dot(outline, outline));
                         }
                         // An unrelated embroidered detail may occupy the same UV island.
-                        if (error2 < 0.012 * 0.012)
+                        if (error2 < tolerance * tolerance)
                         {
                             float mixInk = smoothstep(0.22, 0.78, position);
                             float3 source = lerp(a.xyz, b.xyz, mixInk);
